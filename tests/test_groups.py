@@ -1,0 +1,119 @@
+"""PowerPhotos library groups: shown by `libraries`, and a group's name stands for its libraries as a source."""
+import csv
+import io
+import os
+
+import pytest
+from typer.testing import CliRunner
+
+from apple.cli import app
+from apple.photos import powerphotos as pp
+from test_powerphotos import A, B, C, D, add_photos, copying_updates_the_database, mac, make_library, no_waiting, scratch_root  # noqa: F401
+
+runner = CliRunner()
+
+
+def grouped(mac, monkeypatch, **groups):
+    """Publishes the libraries again with each of them in the group it is given (name -> group)."""
+    monkeypatch.setenv("FAKE_LIBRARIES", "\n".join(f"{n}\t{p}/\t{groups.get(n, '')}" for n, p in mac.libraries.items()))
+
+
+def two_members(mac, monkeypatch, first, second):
+    mac.make("m1", 19607)
+    mac.make("m2", 19607)
+    add_photos(mac.libraries["m1"], first)
+    add_photos(mac.libraries["m2"], second)
+    grouped(mac, monkeypatch, m1="Years", m2="Years")
+
+
+def rows_of(result):
+    return list(csv.DictReader(io.StringIO(result.stdout)))
+
+
+def test_libraries_names_the_group_of_a_library_in_a_fourth_column_and_leaves_the_others_as_they_were(mac, monkeypatch):
+    grouped(mac, monkeypatch, **{"photos-2018": "Years"})
+    lines = {line.split("\t")[0]: line.split("\t") for line in runner.invoke(app, ["photos", "libraries"]).output.splitlines()}
+    assert lines["photos-2018"][3] == "Years" and len(lines["photos-2018"]) == 4
+    assert len(lines["Source"]) == 3 and lines["Source"][2] == "19607"
+    assert pp.groups() == {"Years": ["photos-2018"]}
+
+
+def test_diff_takes_a_group_as_the_union_of_its_libraries(mac, monkeypatch):
+    two_members(mac, monkeypatch, [A, B], [C])
+    add_photos(mac.libraries["Source"], [A, B, C, D])
+    result = runner.invoke(app, ["photos", "diff", "Source", "Years", "--only", "left", "--format", "csv", "--fields", "name"])
+    assert [r["name"] for r in rows_of(result)] == ["d.jpg"]  # a and b are in m1, c in m2
+    both = runner.invoke(app, ["photos", "match", "Years", "Source", "--format", "csv", "--fields", "left_name,right_name"])
+    assert sorted(r["left_name"] for r in rows_of(both)) == ["a.jpg", "b.jpg", "c.mov"]
+
+
+def test_a_photo_two_members_hold_is_counted_once_unless_every_copy_is_asked_for(mac, monkeypatch):
+    two_members(mac, monkeypatch, [A], [A])
+    add_photos(mac.libraries["Source"], [A])
+    assert runner.invoke(app, ["photos", "diff", "Source", "Years"]).exit_code == 0
+    counted = runner.invoke(app, ["photos", "diff", "Years", "Source", "--include-duplicates", "--only", "left", "--format", "csv", "--fields", "name"])
+    assert [r["name"] for r in rows_of(counted)] == ["a.jpg"]  # the second copy has no partner
+
+
+def test_missing_takes_a_group(mac, monkeypatch):
+    two_members(mac, monkeypatch, [("2018-03-05 10:00:00", 0, "gone.heic", "shared")], [A])
+    result = runner.invoke(app, ["photos", "missing", "--library", "Years", "--format", "csv"])
+    assert [r["name"] for r in rows_of(result)] == ["gone.heic"]
+
+
+def test_an_unknown_name_is_still_not_a_library(mac, monkeypatch):
+    two_members(mac, monkeypatch, [A], [B])
+    result = runner.invoke(app, ["photos", "diff", "Source", "Nope"])
+    assert result.exit_code == 1 and "No library named Nope" in result.output
+
+
+def test_a_name_that_is_a_library_and_a_group_is_refused(mac, monkeypatch):
+    two_members(mac, monkeypatch, [A], [B])
+    grouped(mac, monkeypatch, m1="Source", m2="Source")
+    group_and_library = runner.invoke(app, ["photos", "diff", "Source", "Source"])
+    assert group_and_library.exit_code == 1 and "both a library and a library group" in group_and_library.output
+
+
+def test_copy_from_a_group_copies_each_member_in_turn_and_a_photo_two_hold_once(mac, monkeypatch):
+    copying_updates_the_database(monkeypatch, mac)
+    two_members(mac, monkeypatch, [A, B], [B, C])
+    add_photos(mac.libraries["photos-2018"], [])
+    result = runner.invoke(app, ["photos", "copy", "Years", "photos-2018"])
+    assert result.exit_code == 0, result.output
+    calls = mac.calls("copy-ids.applescript")
+    assert [call[0] for call in calls] == ["m1", "m2"]
+    assert calls[0][2] == ["UUID1", "UUID2"] and calls[1][2] == ["UUID2"]  # b is in m1 and was brought by then; m2 adds only c
+    assert "Years: m1" in result.output and "Years: m2" in result.output
+
+
+def test_copy_into_a_group_is_refused_and_says_to_name_a_library(mac, monkeypatch):
+    two_members(mac, monkeypatch, [A], [B])
+    result = runner.invoke(app, ["photos", "copy", "Source", "Years"])
+    assert result.exit_code == 2 and "is a PowerPhotos library group: name the one library to copy into" in " ".join(result.output.replace("│", " ").split())
+    assert mac.calls("copy-ids.applescript") == []
+
+
+def test_split_into_a_group_uses_only_the_libraries_the_group_holds(mac, monkeypatch):
+    add_photos(mac.libraries["Source"], [A])
+    grouped(mac, monkeypatch, **{"photos-2019": "Years"})  # photos-2018 is not in the group
+    result = runner.invoke(app, ["photos", "split", "Source", "Years", "--media", "photos", "--years", "2018", "--dry-run"])
+    assert "photos-2018: library missing" in result.output and mac.calls("copy-ids.applescript") == []
+    grouped(mac, monkeypatch, **{"photos-2018": "Years"})
+    result = runner.invoke(app, ["photos", "split", "Source", "Years", "--media", "photos", "--years", "2018", "--dry-run"])
+    assert "library missing" not in result.output and "photos-2018" in result.output
+
+
+def test_split_takes_no_group_as_its_source(mac, monkeypatch):
+    two_members(mac, monkeypatch, [A], [B])
+    result = runner.invoke(app, ["photos", "split", "Years", "--media", "photos", "--years", "2018"])
+    assert result.exit_code == 2 and "is a PowerPhotos library group: split takes one library as its source" in " ".join(result.output.replace("│", " ").split())
+
+
+def test_merge_photos_adds_the_counts_and_keeps_every_file_where_it_is(tmp_path, mac):
+    add_photos(mac.libraries["photos-2018"], [A, B])
+    add_photos(mac.libraries["photos-2019"], [B, D])
+    merged = pp.merge_photos([pp.library_photos(mac.libraries["photos-2018"]), pp.library_photos(mac.libraries["photos-2019"])])
+    assert sum(merged.visible.values()) == 4 and merged.visible[("2018-03-02 11:00:00", "100", "b.jpg")] == 2
+    key = ("2018-03-02 11:00:00", "100", "b.jpg")
+    assert len(merged.files[key]) == 2 and all(os.path.isabs(path) and os.path.exists(path) for path in merged.files[key])
+    assert not merged.original_missing(key)
