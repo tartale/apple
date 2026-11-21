@@ -15,7 +15,9 @@ runner = CliRunner()
 
 def grouped(mac, monkeypatch, **groups):
     """Publishes the libraries again with each of them in the group it is given (name -> group)."""
-    monkeypatch.setenv("FAKE_LIBRARIES", "\n".join(f"{n}\t{p}/\t{groups.get(n, '')}" for n, p in mac.libraries.items()))
+    monkeypatch.setenv("FAKE_LIBRARIES", "\n".join(f"{n}\t{p}/\t{groups.get(n, '')}" for n, p in mac.libraries.items() if "/" not in n))
+    for n, group in groups.items():  # the fake copies and trash read a library by the name the command gives, which a group qualifies
+        mac.libraries[f"{group}/{n}"] = mac.libraries[n]
 
 
 def two_members(mac, monkeypatch, first, second):
@@ -81,9 +83,9 @@ def test_copy_from_a_group_copies_each_member_in_turn_and_a_photo_two_hold_once(
     result = runner.invoke(app, ["photos", "copy", "Years", "photos-2018"])
     assert result.exit_code == 0, result.output
     calls = mac.calls("copy-ids.applescript")
-    assert [call[0] for call in calls] == ["m1", "m2"]
+    assert [call[0] for call in calls] == ["Years\tm1", "Years\tm2"]  # a library of a group is named to the script with its group
     assert calls[0][2] == ["UUID1", "UUID2"] and calls[1][2] == ["UUID2"]  # b is in m1 and was brought by then; m2 adds only c
-    assert "Years: m1" in result.output and "Years: m2" in result.output
+    assert "Years: Years/m1" in result.output and "Years: Years/m2" in result.output
 
 
 def test_copy_into_a_group_is_refused_and_says_to_name_a_library(mac, monkeypatch):
@@ -117,3 +119,68 @@ def test_merge_photos_adds_the_counts_and_keeps_every_file_where_it_is(tmp_path,
     key = ("2018-03-02 11:00:00", "100", "b.jpg")
     assert len(merged.files[key]) == 2 and all(os.path.isabs(path) and os.path.exists(path) for path in merged.files[key])
     assert not merged.original_missing(key)
+
+
+def namespaces(mac, monkeypatch):
+    """Two groups that each hold a photos-2018, and one library of that name that is in no group."""
+    for name in ("one-2018", "two-2018"):
+        mac.make(name, 19607)
+    monkeypatch.setenv("FAKE_LIBRARIES", "\n".join([
+        f"Source\t{mac.libraries['Source']}/\t",
+        f"photos-2018\t{mac.libraries['one-2018']}/\tOne",
+        f"photos-2018\t{mac.libraries['two-2018']}/\tTwo",
+    ]))
+    mac.libraries["One/photos-2018"] = mac.libraries["one-2018"]
+    mac.libraries["Two/photos-2018"] = mac.libraries["two-2018"]
+
+
+def test_a_group_is_a_namespace_two_groups_can_each_hold_a_library_of_one_name(mac, monkeypatch):
+    namespaces(mac, monkeypatch)
+    found = pp.libraries()
+    assert found["One/photos-2018"] == mac.libraries["one-2018"] and found["Two/photos-2018"] == mac.libraries["two-2018"]
+    assert "photos-2018" not in found and found.ambiguous == {"photos-2018": ["One/photos-2018", "Two/photos-2018"]}
+    assert pp.script_name(found, "Two/photos-2018") == "Two\tphotos-2018" and pp.plain_name(found, "Two/photos-2018") == "photos-2018"
+    said = runner.invoke(app, ["photos", "diff", "Source", "photos-2018"])
+    assert said.exit_code == 1 and "photos-2018 is the name of libraries in several library groups: say which, as One/photos-2018 or Two/photos-2018" in said.output
+
+
+def test_a_library_in_no_group_keeps_the_plain_name_when_a_group_has_one_of_the_same_name(mac, monkeypatch):
+    mac.make("loose-2018", 19607)
+    monkeypatch.setenv("FAKE_LIBRARIES", "\n".join([f"photos-2018\t{mac.libraries['loose-2018']}/\t", f"photos-2018\t{mac.libraries['photos-2018']}/\tOne"]))
+    found = pp.libraries()
+    assert found["photos-2018"] == mac.libraries["loose-2018"] and found["One/photos-2018"] == mac.libraries["photos-2018"]
+    assert found.specs["photos-2018"] == "photos-2018" and found.specs["One/photos-2018"] == "One\tphotos-2018" and not found.ambiguous
+
+
+def test_two_libraries_of_one_name_in_one_group_are_still_a_clash(mac, monkeypatch):
+    monkeypatch.setenv("FAKE_LIBRARIES", "\n".join([f"x\t{mac.libraries['Source']}/\tG", f"x\t{mac.libraries['photos-2018']}/\tG"]))
+    with pytest.raises(pp.PowerPhotosError, match="share a name"):
+        pp.libraries()
+
+
+def test_split_into_a_group_files_each_year_into_the_group_s_library_of_that_name(mac, monkeypatch):
+    namespaces(mac, monkeypatch)
+    add_photos(mac.libraries["Source"], [A])
+    add_photos(mac.libraries["one-2018"], [])
+    add_photos(mac.libraries["two-2018"], [])
+    copying_updates_the_database(monkeypatch, mac)
+    result = runner.invoke(app, ["photos", "split", "Source", "Two", "--media", "photos", "--years", "2018"])
+    assert result.exit_code == 0, result.output
+    assert [call[1] for call in mac.calls("copy-ids.applescript")] == ["Two\tphotos-2018"] and "Two/photos-2018" in result.output
+    spelled = runner.invoke(app, ["photos", "split", "Source", "One/{media}-{year}", "--media", "photos", "--years", "2018"])
+    assert spelled.exit_code == 0 and [call[1] for call in mac.calls("copy-ids.applescript")][-1] == "One\tphotos-2018"
+
+
+def test_the_scripts_take_a_library_with_its_group():
+    copy_ids = (pp.APPLESCRIPTS / "copy-ids.applescript").read_text()
+    copy_photos = (pp.APPLESCRIPTS / "copy-photos.applescript").read_text()
+    trash = (pp.APPLESCRIPTS / "trash-ids.applescript").read_text()
+    for script in (copy_ids, copy_photos):
+        assert "return library (item 2 of parts) of library group (item 1 of parts)" in script and "my libraryNamed(sourceName)" in script
+    assert 'return "library " & my asLiteral(item 2 of parts) & " of library group " & my asLiteral(item 1 of parts)' in trash
+    assert "my libraryReference(libraryName)" in trash
+
+
+def test_the_listing_script_reads_the_group_of_each_library():
+    script = (pp.APPLESCRIPTS / "libraries.applescript").read_text()
+    assert "name of (library group of library i)" in script and "& tab & theGroup" in script

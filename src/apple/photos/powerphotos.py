@@ -89,13 +89,52 @@ def duplicate_names(entries: List[Tuple[str, Path]]) -> str:
     return f"These PowerPhotos libraries share a name, so it is not clear which one is meant: {'; '.join(clashes)}." if clashes else ""
 
 
-def libraries() -> Dict[str, Path]:
-    """The libraries in PowerPhotos' list: name -> path on disk. Raises PowerPhotosError when two share a name."""
-    entries = listing()
-    clash = duplicate_names(entries)
+class Libraries(dict):
+    """The libraries in PowerPhotos' list: name -> path on disk. A library in a library group has the name `Group/Name`, so a
+    library group is a namespace and two groups can each hold a `photos-2018`; its plain name works too when no other library
+    has it, and for the library that is in no group when one is (a plain name that several libraries share is in ambiguous,
+    with the names that tell them apart). specs maps a name to what the scripts take: `Group<TAB>Name` for a library in a group."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.specs: Dict[str, str] = {}
+        self.ambiguous: Dict[str, List[str]] = {}
+
+
+def libraries() -> Libraries:
+    """The libraries in PowerPhotos' list, by the names Libraries describes. Raises PowerPhotosError when two in the same
+    group (or both in none) share a name."""
+    rows = listing_rows()
+    clash = duplicate_names([(f"{group}/{name}" if group else name, path) for name, path, group in rows])
     if clash:
         raise PowerPhotosError(f"{clash} Rename one in PowerPhotos.")
-    return dict(entries)
+    found = Libraries()
+    by_name: Dict[str, List[Tuple[str, Path, str]]] = {}
+    for row in rows:
+        by_name.setdefault(row[0], []).append(row)
+        name, path, group = row
+        if group:
+            found[f"{group}/{name}"] = path
+            found.specs[f"{group}/{name}"] = f"{group}\t{name}"
+    for name, same in by_name.items():
+        loose = [row for row in same if not row[2]]
+        chosen = loose[0] if loose else same[0] if len(same) == 1 else None
+        if chosen is None:
+            found.ambiguous[name] = [f"{group}/{name}" for _, _, group in same]
+            continue
+        found[name] = chosen[1]
+        found.specs[name] = f"{chosen[2]}\t{name}" if chosen[2] else name
+    return found
+
+
+def script_name(libraries: dict, name: str) -> str:
+    """What the AppleScripts take for the library called name: `Group<TAB>Name` for a library in a library group, else its name."""
+    return getattr(libraries, "specs", {}).get(name, name)
+
+
+def plain_name(libraries: dict, name: str) -> str:
+    """The name PowerPhotos itself shows for the library called name (without its group)."""
+    return script_name(libraries, name).rpartition("\t")[2]
 
 
 def photos_query(db: sqlite3.Connection, trashed: bool = False) -> str:

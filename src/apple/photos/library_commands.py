@@ -122,13 +122,17 @@ def known_libraries() -> dict:
 
 def need(libraries: dict, name: str) -> Path:
     if name not in libraries:
+        several = getattr(libraries, "ambiguous", {}).get(name)
+        if several:
+            fail(f"{name} is the name of libraries in several library groups: say which, as {' or '.join(several)}.")
         fail(f"No library named {name} in PowerPhotos (`./apple photos libraries` lists them).")
     return libraries[name]
 
 
 def looks_like_a_path(text: str) -> bool:
-    """Whether text is written as a path (it has a / in it, or starts with ~ or .) and so cannot be a library's name."""
-    return "/" in text or text.startswith(("~", "."))
+    """Whether text is written as a path (it starts with /, ~ or .) and so cannot be a library's name. `Group/Name`, a library in a
+    library group, is a name."""
+    return text.startswith(("/", "~", "."))
 
 
 def group_members(name: str) -> Optional[list]:
@@ -141,10 +145,10 @@ def group_members(name: str) -> Optional[list]:
         rows = pp.listing_rows()
     except pp.PowerPhotosError as error:
         fail(f"Could not list the PowerPhotos libraries: {error}")
-    members = [library for library, _, group in rows if group == name]
+    members = [f"{group}/{library}" for library, _, group in rows if group == name]
     if not members:
         return None
-    if any(library == name for library, _, _ in rows):
+    if any(library == name and not group for library, _, group in rows):
         fail(f"{name} is both a library and a library group in PowerPhotos, so it is not clear which is meant. Rename one.")
     return members
 
@@ -172,7 +176,10 @@ def find_library(name_or_path: str) -> Path:
     if looks_like_a_path(name_or_path):
         fail(f"{name_or_path} does not exist.")
     require_macos()
-    return need(known_libraries(), name_or_path)
+    libraries = known_libraries()
+    if "/" in name_or_path and name_or_path not in libraries:
+        fail(f"{name_or_path} does not exist. PowerPhotos has no library of that name either (`./apple photos libraries` lists them).")
+    return need(libraries, name_or_path)
 
 
 def resolve_upgrade(name: str, path: Path, source_version: Optional[int], mode: OnUpgrade, reason: str) -> bool:
@@ -286,6 +293,7 @@ def copy_one(
     """Copies one date range, or the photos with the given Photos identifiers."""
     source_path = need(libraries, source)
     destination_path = need(libraries, destination)
+    source_spec, destination_spec = pp.script_name(libraries, source), pp.script_name(libraries, destination)
     source_version = pp.model_version(source_path)
     destination_version = pp.model_version(destination_path)
     if source_version is not None and destination_version is not None and destination_version < source_version:
@@ -298,10 +306,10 @@ def copy_one(
             script = "copy-ids.applescript"
             listing = Path(scratch) / "ids.txt"
             listing.write_text("\n".join(ids) + "\n", encoding="utf-8")
-            args = [source, destination, str(listing), "true" if check_duplicates else "false"]
+            args = [source_spec, destination_spec, str(listing), "true" if check_duplicates else "false"]
         else:
             script = "copy-photos.applescript"
-            args = [source, destination, since.isoformat() if since else "-", before.isoformat() if before else "-", media]
+            args = [source_spec, destination_spec, since.isoformat() if since else "-", before.isoformat() if before else "-", media]
         while True:
             try:
                 output = pp.run_applescript(script, *args)
@@ -323,7 +331,7 @@ def trash_ids(libraries: dict, library: str, ids: list) -> tuple:
         listing = Path(scratch) / "ids.txt"
         listing.write_text("\n".join(ids) + "\n", encoding="utf-8")
         try:
-            output = pp.run_applescript("trash-ids.applescript", library, str(listing))
+            output = pp.run_applescript("trash-ids.applescript", pp.script_name(libraries, library), str(listing))
         except pp.PowerPhotosError as error:
             fail(f"PowerPhotos failed: {error}")
     return int(output.rsplit(" ", 1)[-1]), [line.partition("\t")[2] for line in output.splitlines() if line.startswith("missing\t")]
@@ -1295,7 +1303,7 @@ def wait_for_copy(libraries: dict, library: str, expected: Counter, match: match
 
     def look() -> None:
         if seen["report"] is None:
-            seen["report"] = powerphotos_reports.find(before, library)
+            seen["report"] = powerphotos_reports.find(before, pp.plain_name(libraries, library))
         report = powerphotos_reports.read(seen["report"]) if seen["report"] else None
         if report is not None:
             seen["failed"] = {by_uuid[uuid]: why for uuid, why in report.failed.items() if uuid in by_uuid and by_uuid[uuid] in expected}
@@ -1692,10 +1700,8 @@ def split_command(
             libraries = known_libraries()
             if source and group_members(source) is not None:
                 raise typer.BadParameter(f"{source} is a PowerPhotos library group: split takes one library as its source")
-            members = group_members(destination_name) if "{" not in destination_name else None
-            if members is not None:  # a library group: each year goes into the library of its name, which the group must hold
-                destination_name = "{media}-{year}"
-                libraries = {name: path for name, path in libraries.items() if name in members or name == source}
+            if "{" not in destination_name and group_members(destination_name) is not None:  # a library group: its libraries are named for the year
+                destination_name = f"{destination_name}/{{media}}-{{year}}"
             source_data = read_library(libraries, source) if source and (skip_complete or max_bytes or check) else None
             if check:
                 if source and source_data is None:

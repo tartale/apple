@@ -1,5 +1,6 @@
 -- Moves the photos of one PowerPhotos library whose Photos identifiers are listed in a text file to its Recently Deleted album.
 -- Usage: osascript trash-ids.applescript <library> <file with one identifier per line>
+-- (<library> is a name, or Group<TAB>Name for a library in a library group)
 -- An identifier is the UUID that starts the id PowerPhotos gives a photo (<UUID>/L0/001), which names exactly one photo.
 -- PowerPhotos' delete moves photos to Recently Deleted; nothing is removed from disk. Prints "missing<tab><identifier>"
 -- for each listed identifier that no photo of the library has (PowerPhotos does not list hidden items), then "deleted <n>".
@@ -46,7 +47,7 @@ on deleteBatch(libraryName, uuids)
 		if tests is not "" then set tests to tests & " or "
 		set tests to tests & "id is " & my asLiteral((contents of anId) & "/L0/001")
 	end repeat
-	set filterText to "(every photo of library " & my asLiteral(libraryName) & " whose " & tests & ")"
+	set filterText to "(every photo of " & my libraryReference(libraryName) & " whose " & tests & ")"
 	set foundIds to run script "with timeout of " & timeoutSeconds & " seconds" & linefeed & "tell application \"PowerPhotos\"" & linefeed & "set foundIds to id of " & filterText & linefeed & "if (count of foundIds) > 0 then delete " & filterText & linefeed & "return foundIds" & linefeed & "end tell" & linefeed & "end timeout"
 	set foundLines to ""
 	repeat with aFoundId in foundIds
@@ -55,6 +56,15 @@ on deleteBatch(libraryName, uuids)
 	end repeat
 	return foundLines
 end deleteBatch
+
+-- A library is named "Name", or "Group<TAB>Name" for the library Name in the library group Group.
+on libraryReference(spec)
+	set AppleScript's text item delimiters to tab
+	set parts to text items of spec
+	set AppleScript's text item delimiters to ""
+	if (count of parts) is 2 then return "library " & my asLiteral(item 2 of parts) & " of library group " & my asLiteral(item 1 of parts)
+	return "library " & my asLiteral(spec)
+end libraryReference
 
 on asLiteral(theText)
 	return "\"" & my replacing(my replacing(theText, "\\", "\\\\"), "\"", "\\\"") & "\""
