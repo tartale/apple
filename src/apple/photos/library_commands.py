@@ -1,6 +1,7 @@
 """`./apple photos libraries|diff|copy|split`: compare and move photos between Photos libraries with PowerPhotos (macOS only)."""
 import csv
 import json
+import os
 import re
 import sys
 import tempfile
@@ -337,17 +338,20 @@ def trash_ids(libraries: dict, library: str, ids: list) -> tuple:
     return int(output.rsplit(" ", 1)[-1]), [line.partition("\t")[2] for line in output.splitlines() if line.startswith("missing\t")]
 
 
-def libraries_command(
+def libraries_group(
+    ctx: typer.Context,
     outdated: Annotated[
         bool,
         typer.Option("--outdated", help="List only the libraries older than the reference, which Photos must upgrade before they accept photos."),
     ] = False,
     against: Annotated[
         Optional[str],
-        typer.Option(help="With --outdated: the library whose version is the reference. The default is the newest version among the libraries."),
+        typer.Option(help="With --outdated: the library whose version is the reference, a name or the path of a .photoslibrary. The default is APPLE_PHOTOS_DEFAULT_LIBRARY, the default library, and without one the newest version among the libraries."),
     ] = None,
 ) -> None:
     """[macOS only] List the libraries in PowerPhotos with where each is on disk, its Photos database version and, for a library that is in a library group, the group's name as a fourth column.
+
+    `libraries upgrade` upgrades libraries by opening each in Photos.
 
     A library group's name can stand for its libraries as the source of `diff`, `match`, `missing` and `copy`.
 
@@ -355,8 +359,13 @@ def libraries_command(
     The listing reads each database as it is on disk, which is instant but can miss a version Photos wrote moments ago;
     --outdated reads the write-ahead log too, which is exact but copies each database, slow over a network share.
     With --outdated, only those are listed (one per line on stdout, so it can be used in a script); libraries whose version
-    cannot be read, such as iPhoto or Aperture libraries, are named on stderr.
+    cannot be read, such as iPhoto or Aperture libraries, are named on stderr. The reference is the default library
+    (APPLE_PHOTOS_DEFAULT_LIBRARY, or --against), which Photos itself keeps current; with neither, the newest library.
     """
+    if ctx.invoked_subcommand is not None:
+        if outdated or against:
+            raise typer.BadParameter("--outdated and --against list libraries; give them to `upgrade` itself, after its name")
+        return
     require_macos()
     if against and not outdated:
         raise typer.BadParameter("--against needs --outdated")
@@ -380,9 +389,13 @@ def libraries_command(
     libraries = dict(entries)
     versions = {name: version for (name, _), version in zip(entries, read)}
 
+    against = against or os.environ.get("APPLE_PHOTOS_DEFAULT_LIBRARY") or None
     if against:
-        need(libraries, against)
-        reference = versions[against]
+        if Path(against).expanduser().is_dir():
+            reference = pp.model_version(Path(against).expanduser(), exact=True)
+        else:
+            need(libraries, against)
+            reference = versions[against]
         if reference is None:
             fail(f"The version of {against} cannot be read, so it cannot be the reference.")
         described = against

@@ -3,7 +3,7 @@ from typing import Annotated
 
 import typer
 
-from apple.photos import library_commands, recover
+from apple.photos import library_commands, library_upgrade, recover
 from apple.photos.backup import run as backup_run
 from apple.photos.organize import run as organize_run
 
@@ -37,7 +37,10 @@ def organize(dry_run: DryRun = False) -> None:
     raise typer.Exit(organize_run(dry_run))
 
 
-app.command("libraries")(library_commands.libraries_command)
+libraries_app = typer.Typer(help="List the libraries in PowerPhotos, or upgrade them (macOS only).", invoke_without_command=True)
+libraries_app.callback(invoke_without_command=True)(library_commands.libraries_group)
+libraries_app.command("upgrade")(library_upgrade.upgrade_command)
+app.add_typer(libraries_app, name="libraries")
 app.command("diff")(library_commands.diff_command)
 app.command("match")(library_commands.match_command)
 app.command("missing")(recover.missing_command)

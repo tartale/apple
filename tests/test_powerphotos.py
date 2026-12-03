@@ -2168,3 +2168,21 @@ def test_fix_names_only_the_photos_that_left_the_library_as_moved(mac, monkeypat
     result = fix()
     assert "photos-2018: moved 1 to its Recently Deleted: old.jpg" in result.output
     assert "photos-2018: NOT moved, 1 of 2 are still in it although PowerPhotos reported 2 deleted" in result.output and "older.jpg" in result.output
+
+
+def test_outdated_defaults_to_the_default_library_whatever_the_newest_is(mac, monkeypatch):
+    mac.make("photos-2017", 19320)
+    mac.make("videos-henry", 15323)
+    mac.make("ahead", 20000)
+    monkeypatch.setenv("APPLE_PHOTOS_DEFAULT_LIBRARY", "photos-2017")
+    result = runner.invoke(app, ["photos", "libraries", "--outdated"])
+    assert lines(result.stdout) == ["videos-henry"] and "Reference: 19320 (photos-2017). 1 older." in result.stderr  # not ahead's 20000
+    overridden = runner.invoke(app, ["photos", "libraries", "--outdated", "--against", "ahead"])
+    assert len(lines(overridden.stdout)) > 1 and "(ahead)" in overridden.stderr
+    by_path = runner.invoke(app, ["photos", "libraries", "--outdated", "--against", str(mac.libraries["photos-2017"])])
+    assert lines(by_path.stdout) == ["videos-henry"]
+
+
+def test_the_default_library_is_not_a_reason_to_refuse_the_plain_listing(mac, monkeypatch):
+    monkeypatch.setenv("APPLE_PHOTOS_DEFAULT_LIBRARY", "photos-2018")
+    assert runner.invoke(app, ["photos", "libraries"]).exit_code == 0
