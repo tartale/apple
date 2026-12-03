@@ -100,7 +100,10 @@ def upgrade_command(
         raise typer.BadParameter("name the libraries to upgrade, or give --outdated")
     known = known_libraries()
     targets = wanted_libraries(libraries or [], known)
-    typer.echo(f"Reading the versions of {len(known)} libraries ...", err=True)
+    typer.echo(
+        f"Reading the Photos version of each of the {len(known)} libraries in PowerPhotos, to find the newest, which is what each is upgraded to"
+        + (" and which are behind it" if outdated else "") + " ...", err=True,
+    )
     with ThreadPoolExecutor(max_workers=8) as pool:  # a database on a network share is slow to read: overlap them
         versions = dict(zip(known, pool.map(lambda path: pp.model_version(path, exact=False), known.values())))
     if against:
@@ -112,6 +115,7 @@ def upgrade_command(
         if not readable:
             fail("No library's version can be read.")
         reference = max(readable)
+    named = len(targets)
     if outdated:
         have = {path.resolve() for _, path in targets}
         for name, path in known.items():
@@ -119,11 +123,15 @@ def upgrade_command(
                 targets.append((name, path))
                 have.add(path.resolve())
     if not targets:
-        typer.echo(f"Nothing to upgrade (reference version {reference}).")
+        typer.echo(f"Nothing to upgrade: no library is behind version {reference}, the newest of the {len(known)} libraries.")
         return
     dry = is_dry_run(dry_run)
     todo = []
-    typer.echo(f"Checking {len(targets)} librar{'y' if len(targets) == 1 else 'ies'} ...", err=True)
+    reference_from = f"that of {against}" if against else f"the newest of the {len(known)} libraries"
+    typer.echo(
+        f"Reference version {reference} ({reference_from}). Checking {len(targets)} librar{'y' if len(targets) == 1 else 'ies'} against it"
+        + (f": {named} named, {len(targets) - named} more behind it" if outdated else "") + " ...", err=True,
+    )
     with ThreadPoolExecutor(max_workers=8) as pool:  # exact: the write-ahead log too, which can mean copying the database
         exact = list(pool.map(lambda target: pp.model_version(target[1], exact=True), targets))
     for (label, path), version in zip(targets, exact):

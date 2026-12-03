@@ -121,7 +121,7 @@ def test_it_runs_only_on_a_mac(monkeypatch):
 
 def test_nothing_is_done_when_no_library_is_behind(mac, photos):
     result = runner.invoke(app, ["photos", "upgrade", "--outdated"])
-    assert result.exit_code == 0 and "Nothing to upgrade (reference version 19607)." in result.output and photos["opened"] == []
+    assert result.exit_code == 0 and "Nothing to upgrade: no library is behind version 19607, the newest of the 3 libraries." in result.output and photos["opened"] == []
 
 
 def test_a_library_that_takes_a_while_says_where_it_is_and_what_to_click(mac, photos, monkeypatch):
@@ -136,4 +136,7 @@ def test_a_library_that_takes_a_while_says_where_it_is_and_what_to_click(mac, ph
 def test_what_is_slow_says_what_it_is_doing_before_it_starts(mac, photos):
     old_libraries(mac, **{"old-a": 15000})
     result = runner.invoke(app, ["photos", "upgrade", "old-a", "--dry-run"])
-    assert "Reading the versions of 4 libraries ..." in result.output and "Checking 1 library ..." in result.output
+    assert "Reading the Photos version of each of the 4 libraries in PowerPhotos, to find the newest, which is what each is upgraded to ..." in result.output
+    assert "Reference version 19607 (the newest of the 4 libraries). Checking 1 library against it ..." in result.output
+    both = runner.invoke(app, ["photos", "upgrade", "old-a", "--outdated", "--dry-run"])
+    assert "and which are behind it ..." in both.output and "Checking 1 library against it: 1 named, 0 more behind it ..." in both.output
