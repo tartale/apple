@@ -38,10 +38,11 @@ def wanted_libraries(arguments: List[str], libraries: dict) -> List[tuple]:
     return unique
 
 
-def upgrade_one(label: str, path: Path, reference: int, timeout: float) -> Optional[int]:
-    """Has Photos open the library until its version reaches reference, then lets Photos finish and quit. Returns the version it
-    ended at, or None when it was not reached in timeout minutes (Photos is then left as it is: it may be waiting for a click)."""
-    pp.open_in_photos(path)
+def upgrade_one(label: str, path: Path, reference: int, timeout: float, hidden: bool = True) -> Optional[int]:
+    """Has Photos open the library (hidden: in the background, with no window shown) until its version reaches reference, then lets
+    Photos finish and quit. Returns the version it ended at, or None when it was not reached in timeout minutes (Photos is then
+    left as it is: it may be waiting for a click)."""
+    pp.open_in_photos(path, hidden)
     started = time.monotonic()
     deadline = started + timeout * 60
     looked = 0
@@ -89,6 +90,10 @@ def upgrade_command(
         float,
         typer.Option(help="Minutes to wait for Photos to upgrade one library before giving up on it and stopping."),
     ] = 60.0,
+    visible: Annotated[
+        bool,
+        typer.Option("--visible", help="Open Photos in the foreground, with its window. By default Photos is opened in the background (hidden), so the upgrade does not take over the screen; use this to see, and answer, anything Photos asks."),
+    ] = False,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Open nothing; say which libraries would be upgraded. Same as DRY_RUN=true.")] = False,
 ) -> None:
     """[macOS only] Upgrade Photos libraries by opening each in Photos in turn.
@@ -97,9 +102,11 @@ def upgrade_command(
     reference is the version of --against (APPLE_PHOTOS_DEFAULT_LIBRARY), the library Photos itself keeps current. For each
     library of the list (and, with --outdated, each of PowerPhotos' libraries that is behind), Photos is asked to open it; the
     command waits until the library's database has the reference version, lets Photos finish, quits it, and goes on to the
-    next. A library that is already current is left alone. Photos must not be open when the command starts. If Photos shows a
-    button to upgrade the library, click it: the command waits (--timeout) and says where the library is about every 30 seconds. A library that
-    is not upgraded in time stops the run (exit 1), and Photos is left open on it.
+    next. A library that is already current is left alone. Photos must not be open when the command starts. Photos is opened in
+    the background, hidden, so the upgrade does not take over the screen; --visible opens it in the foreground, to see and answer
+    anything it asks. The command waits (--timeout) and says where the library is about every 30 seconds. A library that is
+    not upgraded in time stops the run (exit 1), and Photos is left open on it (hidden, unless --visible: bring it forward from the
+    Dock).
     """
     require_macos()
     if not libraries and not outdated:
@@ -153,10 +160,10 @@ def upgrade_command(
             for number, (label, path, version) in enumerate(todo, 1):
                 typer.echo(f"{label} ({number} of {len(todo)}): version {version}, upgrading in Photos ...")
                 started = time.monotonic()
-                reached = upgrade_one(label, path, reference, timeout)
+                reached = upgrade_one(label, path, reference, timeout, hidden=not visible)
                 if reached is None:
                     typer.echo(
-                        f"{label}: not upgraded within {timeout:g} minutes; Photos is left open on it (it may be waiting for you to click to upgrade). "
+                        f"{label}: not upgraded within {timeout:g} minutes; Photos is left open on it{'' if visible else ' (hidden: bring it forward from the Dock, or run again with --visible)'} (it may be waiting for you to click to upgrade). "
                         f"Not reached: {', '.join(name for name, _, _ in todo[number:]) or 'nothing else'}."
                     )
                     failed.append(label)

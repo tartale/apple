@@ -381,8 +381,10 @@ def libraries_open_in_photos() -> List[Path]:
     return found
 
 
-def open_in_photos(library: Path) -> None:
-    subprocess.run(["open", "-a", "Photos", str(library)], check=False)
+def open_in_photos(library: Path, hidden: bool = False) -> None:
+    """Asks Photos to open the library. hidden launches it in the background (`open -g -j`: not brought to the front, with no
+    window shown), though an app that restores its windows may show one anyway."""
+    subprocess.run(["open", *(["-g", "-j"] if hidden else []), "-a", "Photos", str(library)], check=False)
 
 
 def quit_photos() -> None:
