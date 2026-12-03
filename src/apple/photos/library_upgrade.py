@@ -1,4 +1,4 @@
-"""`apple photos upgrade`: opens each library of a list in Photos, one after another, until Photos has upgraded it."""
+"""`apple photos libraries upgrade`: opens each library of a list in Photos, one after another, until Photos has upgraded it."""
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
