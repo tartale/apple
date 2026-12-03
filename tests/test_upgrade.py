@@ -122,3 +122,18 @@ def test_it_runs_only_on_a_mac(monkeypatch):
 def test_nothing_is_done_when_no_library_is_behind(mac, photos):
     result = runner.invoke(app, ["photos", "upgrade", "--outdated"])
     assert result.exit_code == 0 and "Nothing to upgrade (reference version 19607)." in result.output and photos["opened"] == []
+
+
+def test_a_library_that_takes_a_while_says_where_it_is_and_what_to_click(mac, photos, monkeypatch):
+    old_libraries(mac, **{"old-a": 15000})
+    photos["upgrades"] = False
+    monkeypatch.setattr(upgrade_command, "POLL_SECONDS", 15)  # a look every 15 seconds: a line every 30
+    monkeypatch.setattr(upgrade_command.time, "sleep", lambda seconds: None)
+    result = runner.invoke(app, ["photos", "upgrade", "old-a", "--timeout", "0.01"])
+    assert "still waiting (" in result.output and "old-a is at version 15000, needs 19607. If Photos asks to upgrade the library, click the button." in result.output
+
+
+def test_what_is_slow_says_what_it_is_doing_before_it_starts(mac, photos):
+    old_libraries(mac, **{"old-a": 15000})
+    result = runner.invoke(app, ["photos", "upgrade", "old-a", "--dry-run"])
+    assert "Reading the versions of 4 libraries ..." in result.output and "Checking 1 library ..." in result.output

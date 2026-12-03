@@ -1,5 +1,6 @@
 """`apple photos upgrade`: opens each library of a list in Photos, one after another, until Photos has upgraded it."""
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, List, Optional
 
@@ -44,13 +45,15 @@ def upgrade_one(label: str, path: Path, reference: int, timeout: float) -> Optio
     started = time.monotonic()
     deadline = started + timeout * 60
     looked = 0
+    every = max(1, round(30 / max(POLL_SECONDS, 0.001)))  # a look is the database as it is on disk; every few looks it is read with its log too
     while True:
-        version = pp.model_version(path, exact=True)
+        # the database file as it is on disk is instant and can only be behind Photos; the exact read copies it
+        version = pp.model_version(path, exact=looked % every == every - 1)
         if version is not None and version >= reference:
             break
         if time.monotonic() >= deadline:
             return None
-        if looked and looked % max(1, round(60 / POLL_SECONDS)) == 0:
+        if looked and looked % every == 0:
             typer.echo(
                 f"  still waiting ({duration(time.monotonic() - started)}): {label} is at version {version if version is not None else 'unknown'}, "
                 f"needs {reference}. If Photos asks to upgrade the library, click the button.", err=True,
@@ -97,9 +100,11 @@ def upgrade_command(
         raise typer.BadParameter("name the libraries to upgrade, or give --outdated")
     known = known_libraries()
     targets = wanted_libraries(libraries or [], known)
-    versions = {name: pp.model_version(path, exact=True) for name, path in known.items()}
+    typer.echo(f"Reading the versions of {len(known)} libraries ...", err=True)
+    with ThreadPoolExecutor(max_workers=8) as pool:  # a database on a network share is slow to read: overlap them
+        versions = dict(zip(known, pool.map(lambda path: pp.model_version(path, exact=False), known.values())))
     if against:
-        reference = versions[against] if against in versions else pp.model_version(need(known, against), exact=True)
+        reference = versions[against] if against in versions else pp.model_version(need(known, against), exact=False)
         if reference is None:
             fail(f"The version of {against} cannot be read, so it cannot be the reference.")
     else:
@@ -118,8 +123,10 @@ def upgrade_command(
         return
     dry = is_dry_run(dry_run)
     todo = []
-    for label, path in targets:
-        version = pp.model_version(path, exact=True)
+    typer.echo(f"Checking {len(targets)} librar{'y' if len(targets) == 1 else 'ies'} ...", err=True)
+    with ThreadPoolExecutor(max_workers=8) as pool:  # exact: the write-ahead log too, which can mean copying the database
+        exact = list(pool.map(lambda target: pp.model_version(target[1], exact=True), targets))
+    for (label, path), version in zip(targets, exact):
         if version is None:
             typer.echo(f"{label}: its version cannot be read (not a Photos library?), left alone")
         elif version >= reference:
