@@ -100,9 +100,12 @@ def upgrade_command(
         raise typer.BadParameter("name the libraries to upgrade, or give --outdated")
     known = known_libraries()
     targets = wanted_libraries(libraries or [], known)
-    typer.echo(f"Reading the versions of {len(known)} libraries ...", err=True)
-    with ThreadPoolExecutor(max_workers=8) as pool:  # a database on a network share is slow to read: overlap them
-        versions = dict(zip(known, pool.map(lambda path: pp.model_version(path, exact=False), known.values())))
+    if outdated or not against:  # the newest version needs every library; --outdated looks at every library; --against alone names the one to read
+        typer.echo(f"Reading the versions of {len(known)} libraries ...", err=True)
+        with ThreadPoolExecutor(max_workers=8) as pool:  # a database on a network share is slow to read: overlap them
+            versions = dict(zip(known, pool.map(lambda path: pp.model_version(path, exact=False), known.values())))
+    else:
+        versions = {}
     if against:
         reference = versions[against] if against in versions else pp.model_version(need(known, against), exact=False)
         if reference is None:

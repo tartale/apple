@@ -137,3 +137,14 @@ def test_what_is_slow_says_what_it_is_doing_before_it_starts(mac, photos):
     old_libraries(mac, **{"old-a": 15000})
     result = runner.invoke(app, ["photos", "upgrade", "old-a", "--dry-run"])
     assert "Reading the versions of 4 libraries ..." in result.output and "Checking 1 library ..." in result.output
+
+
+def test_with_against_only_the_reference_and_the_named_libraries_are_read(mac, photos, monkeypatch):
+    old_libraries(mac, **{"old-a": 15000, "mid": 17000})
+    photos["newest"] = 17000
+    read = []
+    real = pp.model_version
+    monkeypatch.setattr(pp, "model_version", lambda library, exact=True: read.append(library.name) or real(library, exact))
+    result = runner.invoke(app, ["photos", "upgrade", "old-a", "--against", "mid"])
+    assert result.exit_code == 0 and "Reading the versions of" not in result.output
+    assert {name for name in read} == {"old-a.photoslibrary", "mid.photoslibrary"}  # not Source, photos-2018 or photos-2019
