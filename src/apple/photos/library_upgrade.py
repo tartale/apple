@@ -56,7 +56,7 @@ def upgrade_one(label: str, path: Path, reference: int, timeout: float) -> Optio
         if looked and looked % every == 0:
             typer.echo(
                 f"  still waiting ({duration(time.monotonic() - started)}): {label} is at version {version if version is not None else 'unknown'}, "
-                f"needs {reference}. If Photos asks to upgrade the library, click the button.", err=True,
+                f"needs {reference}.", err=True,
             )
         looked += 1
         time.sleep(POLL_SECONDS)
@@ -98,7 +98,7 @@ def upgrade_command(
     library of the list (and, with --outdated, each of PowerPhotos' libraries that is behind), Photos is asked to open it; the
     command waits until the library's database has the reference version, lets Photos finish, quits it, and goes on to the
     next. A library that is already current is left alone. Photos must not be open when the command starts. If Photos shows a
-    button to upgrade the library, click it: the command waits (--timeout) and says so about once a minute. A library that
+    button to upgrade the library, click it: the command waits (--timeout) and says where the library is about every 30 seconds. A library that
     is not upgraded in time stops the run (exit 1), and Photos is left open on it.
     """
     require_macos()

@@ -124,13 +124,13 @@ def test_nothing_is_done_when_no_library_is_behind(mac, photos):
     assert result.exit_code == 0 and "Nothing to upgrade: no library is behind version 19607, that of Source." in result.output and photos["opened"] == []
 
 
-def test_a_library_that_takes_a_while_says_where_it_is_and_what_to_click(mac, photos, monkeypatch):
+def test_a_library_that_takes_a_while_says_where_it_is(mac, photos, monkeypatch):
     old_libraries(mac, **{"old-a": 15000})
     photos["upgrades"] = False
     monkeypatch.setattr(library_upgrade, "POLL_SECONDS", 15)  # a look every 15 seconds: a line every 30
     monkeypatch.setattr(library_upgrade.time, "sleep", lambda seconds: None)
     result = runner.invoke(app, ["photos", "libraries", "upgrade", "old-a", "--timeout", "0.01", "--against", "Source"])
-    assert "still waiting (" in result.output and "old-a is at version 15000, needs 19607. If Photos asks to upgrade the library, click the button." in result.output
+    assert "still waiting (" in result.output and "old-a is at version 15000, needs 19607." in result.output and "click the button" not in result.output
 
 
 def test_what_is_slow_says_what_it_is_doing_before_it_starts(mac, photos):
