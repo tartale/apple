@@ -8,7 +8,7 @@ from typer.testing import CliRunner
 from apple.cli import app
 from apple.photos import powerphotos as pp
 from apple.photos import library_upgrade
-from test_powerphotos import mac, make_library, no_waiting, scratch_root  # noqa: F401
+from test_powerphotos import FAKES, mac, make_library, no_waiting, scratch_root  # noqa: F401
 
 runner = CliRunner()
 
@@ -27,8 +27,9 @@ def photos(mac, monkeypatch):
     monkeypatch.setattr(library_upgrade, "QUIT_WAIT_SECONDS", 0)
     state = {"open": [], "opened": [], "quit": 0, "upgrades": True, "newest": 19607}
 
-    def open_in_photos(path):
+    def open_in_photos(path, hidden=False):
         state["opened"].append(path)
+        state.setdefault("hidden", []).append(hidden)
         state["open"] = [path]
         if state["upgrades"]:
             set_version(path, state["newest"])
@@ -175,3 +176,29 @@ def test_upgrade_is_a_subcommand_of_libraries_and_the_listing_options_are_not_fo
     assert runner.invoke(app, ["photos", "upgrade", "old-a", "--against", "Source"]).exit_code == 2  # it is no longer a command of its own
     helped = runner.invoke(app, ["photos", "libraries", "upgrade", "--help"])
     assert helped.exit_code == 0 and "--timeout" in helped.output and "--dry-run" in helped.output
+
+
+def test_photos_is_opened_hidden_unless_the_screen_is_asked_for(mac, photos):
+    old_libraries(mac, **{"old-a": 15000, "old-b": 15000})
+    runner.invoke(app, ["photos", "libraries", "upgrade", "old-a", "--against", "Source"])
+    runner.invoke(app, ["photos", "libraries", "upgrade", "old-b", "--against", "Source", "--visible"])
+    assert photos["hidden"] == [True, False]
+
+
+def test_a_library_not_upgraded_in_time_says_how_to_find_the_hidden_photos(mac, photos):
+    old_libraries(mac, **{"old-a": 15000})
+    photos["upgrades"] = False
+    hidden = runner.invoke(app, ["photos", "libraries", "upgrade", "old-a", "--timeout", "0", "--against", "Source"])
+    assert "Photos is left open on it (hidden: bring it forward from the Dock, or run again with --visible)" in hidden.output
+    photos["open"] = []  # Photos was left open by the first run: the user quit it
+    shown = runner.invoke(app, ["photos", "libraries", "upgrade", "old-a", "--timeout", "0", "--against", "Source", "--visible"])
+    assert "Photos is left open on it (it may be waiting" in shown.output
+
+
+def test_the_open_command_gets_the_background_flags_only_when_hidden(tmp_path, monkeypatch):
+    log = tmp_path / "open.log"
+    monkeypatch.setenv("FAKE_OPEN_LOG", str(log))
+    monkeypatch.setenv("PATH", f"{FAKES}:{__import__('os').environ['PATH']}")
+    pp.open_in_photos(tmp_path / "a.photoslibrary", hidden=True)
+    pp.open_in_photos(tmp_path / "b.photoslibrary")
+    assert log.read_text().splitlines() == [f"-g -j -a Photos {tmp_path}/a.photoslibrary", f"-a Photos {tmp_path}/b.photoslibrary"]
