@@ -25,8 +25,8 @@ on run argv
 	set report to ""
 	with timeout of timeoutSeconds seconds
 		tell application "PowerPhotos"
-			set sourceLibrary to library sourceName
-			set destinationLibrary to library destinationName
+			set sourceLibrary to my libraryNamed(sourceName)
+			set destinationLibrary to my libraryNamed(destinationName)
 			repeat with anId in listedIds
 				try
 					set aPhoto to photo id ((contents of anId) & "/L0/001") of sourceLibrary
@@ -47,3 +47,14 @@ on run argv
 	end timeout
 	return report & "found " & (count of wanted)
 end run
+
+-- A library is named "Name", or "Group<TAB>Name" for the library Name in the library group Group.
+on libraryNamed(spec)
+	set AppleScript's text item delimiters to tab
+	set parts to text items of spec
+	set AppleScript's text item delimiters to ""
+	tell application "PowerPhotos"
+		if (count of parts) is 2 then return library (item 2 of parts) of library group (item 1 of parts)
+		return library spec
+	end tell
+end libraryNamed

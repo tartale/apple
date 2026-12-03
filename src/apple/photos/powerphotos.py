@@ -54,13 +54,29 @@ def run_applescript(name: str, *args: str) -> str:
     return result.stdout.strip()
 
 
-def listing() -> List[Tuple[str, Path]]:
-    """Every library in PowerPhotos' list as (name, path on disk). PowerPhotos allows two with the same name."""
+def listing_rows() -> List[Tuple[str, Path, str]]:
+    """Every library in PowerPhotos' list as (name, path on disk, the name of its library group or ""). PowerPhotos allows two
+    with the same name."""
     found = []
     for line in run_applescript("libraries.applescript").splitlines():
-        name, _, path = line.partition("\t")
+        name, _, rest = line.partition("\t")
+        path, _, group = rest.partition("\t")
         if name:
-            found.append((name, Path(path)))
+            found.append((name, Path(path), group.strip()))
+    return found
+
+
+def listing() -> List[Tuple[str, Path]]:
+    """Every library in PowerPhotos' list as (name, path on disk)."""
+    return [(name, path) for name, path, _ in listing_rows()]
+
+
+def groups() -> Dict[str, List[str]]:
+    """The library groups of PowerPhotos' list: group name -> the names of its libraries, in list order."""
+    found: Dict[str, List[str]] = {}
+    for name, _, group in listing_rows():
+        if group:
+            found.setdefault(group, []).append(name)
     return found
 
 
@@ -73,13 +89,52 @@ def duplicate_names(entries: List[Tuple[str, Path]]) -> str:
     return f"These PowerPhotos libraries share a name, so it is not clear which one is meant: {'; '.join(clashes)}." if clashes else ""
 
 
-def libraries() -> Dict[str, Path]:
-    """The libraries in PowerPhotos' list: name -> path on disk. Raises PowerPhotosError when two share a name."""
-    entries = listing()
-    clash = duplicate_names(entries)
+class Libraries(dict):
+    """The libraries in PowerPhotos' list: name -> path on disk. A library in a library group has the name `Group/Name`, so a
+    library group is a namespace and two groups can each hold a `photos-2018`; its plain name works too when no other library
+    has it, and for the library that is in no group when one is (a plain name that several libraries share is in ambiguous,
+    with the names that tell them apart). specs maps a name to what the scripts take: `Group<TAB>Name` for a library in a group."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.specs: Dict[str, str] = {}
+        self.ambiguous: Dict[str, List[str]] = {}
+
+
+def libraries() -> Libraries:
+    """The libraries in PowerPhotos' list, by the names Libraries describes. Raises PowerPhotosError when two in the same
+    group (or both in none) share a name."""
+    rows = listing_rows()
+    clash = duplicate_names([(f"{group}/{name}" if group else name, path) for name, path, group in rows])
     if clash:
         raise PowerPhotosError(f"{clash} Rename one in PowerPhotos.")
-    return dict(entries)
+    found = Libraries()
+    by_name: Dict[str, List[Tuple[str, Path, str]]] = {}
+    for row in rows:
+        by_name.setdefault(row[0], []).append(row)
+        name, path, group = row
+        if group:
+            found[f"{group}/{name}"] = path
+            found.specs[f"{group}/{name}"] = f"{group}\t{name}"
+    for name, same in by_name.items():
+        loose = [row for row in same if not row[2]]
+        chosen = loose[0] if loose else same[0] if len(same) == 1 else None
+        if chosen is None:
+            found.ambiguous[name] = [f"{group}/{name}" for _, _, group in same]
+            continue
+        found[name] = chosen[1]
+        found.specs[name] = f"{chosen[2]}\t{name}" if chosen[2] else name
+    return found
+
+
+def script_name(libraries: dict, name: str) -> str:
+    """What the AppleScripts take for the library called name: `Group<TAB>Name` for a library in a library group, else its name."""
+    return getattr(libraries, "specs", {}).get(name, name)
+
+
+def plain_name(libraries: dict, name: str) -> str:
+    """The name PowerPhotos itself shows for the library called name (without its group)."""
+    return script_name(libraries, name).rpartition("\t")[2]
 
 
 def photos_query(db: sqlite3.Connection, trashed: bool = False) -> str:
@@ -218,15 +273,42 @@ class Photos(NamedTuple):
     trashed: Counter = Counter()
     ids: dict = {}
     trashed_ids: dict = {}
+    originals: Optional[bool] = None  # whether originals are stored where they are looked for (None: the library has an originals folder)
 
     def original_missing(self, key: tuple) -> bool:
         """True when the item's original file is not stored in the library (Photos keeps a placeholder for photos whose
         original lives only elsewhere, and PowerPhotos does not list those). A library with no originals folder, such as
         one from an older Photos, is never reported as missing a file."""
-        if not (self.library / "originals").is_dir():
+        if not (self.originals if self.originals is not None else (self.library / "originals").is_dir()):
             return False
         paths = self.files.get(key, [])
         return bool(paths) and not any((self.library / path).exists() for path in paths)
+
+
+def merge_photos(parts: List[Photos]) -> Photos:
+    """The photos of several libraries (a library group) as one: each count added, so a photo two of them hold is counted twice
+    (as `diff` counts it unless told to count every copy), and the paths of the files made absolute, so that the result is
+    read from the root."""
+    files: dict = {}
+    uuids: dict = {}
+    identifiers: dict = {}
+    ids: dict = {}
+    trashed_ids: dict = {}
+    for part in parts:
+        for key, stored in part.files.items():
+            files.setdefault(key, []).extend(str(part.library / path) for path in stored)
+        for key, found in part.uuids.items():
+            uuids.setdefault(key, []).extend(found)
+        identifiers.update(part.identifiers)
+        for target, source in ((ids, part.ids), (trashed_ids, part.trashed_ids)):
+            for key, kinds in source.items():
+                for kind, values in kinds.items():
+                    target.setdefault(key, {}).setdefault(kind, set()).update(values)
+    return Photos(
+        Path("/"), sum((p.visible for p in parts), Counter()), sum((p.hidden for p in parts), Counter()), sum((p.bursts for p in parts), Counter()),
+        files, set().union(*(p.shared for p in parts)), sum((p.superseded for p in parts), Counter()), identifiers, uuids,
+        sum((p.trashed for p in parts), Counter()), ids, trashed_ids, any((p.library / "originals").is_dir() for p in parts),
+    )
 
 
 def note_ids(ids: dict, key: tuple, stable, cloud, width=None, height=None) -> None:

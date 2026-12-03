@@ -21,7 +21,7 @@ from apple.photos import powerphotos as pp
 from apple.photos.common import is_dry_run
 from apple.photos.progress import Progress, duration
 from apple.photos.recover_cache import Cache
-from apple.photos.library_commands import DateFormat, DiffFormat, DiffModeOption, ExplainOption, IgnoreTrashOption, Media, cell_text, count, fail, find_library, folder_listing, ids_for, known_libraries, need, parse_mode, plan_write, row_key, within, NameOption, PreferOption, trash_ids
+from apple.photos.library_commands import DateFormat, DiffFormat, DiffModeOption, ExplainOption, IgnoreTrashOption, Media, cell_text, count, fail, find_library, folder_listing, ids_for, known_libraries, library_paths, need, parse_mode, plan_write, read_libraries, row_key, within, NameOption, PreferOption, trash_ids
 from apple.photos.prefer import Prefer
 from apple.photos.recover_sources import DEFAULT, SNAPSHOTS, Found, build_sources, has_wildcard, import_files, parse_search
 from apple.platform import require_macos
@@ -190,11 +190,11 @@ def missing_command(
     if library is None:
         raise typer.BadParameter("--library is needed (or APPLE_PHOTOS_DEFAULT_LIBRARY)")
     match = parse_mode(diff_mode)
-    path = Path(library) if Path(library).is_dir() else find_library(library)
+    paths = [Path(library)] if Path(library).is_dir() else library_paths(library)
     progress = Progress()
     progress.line(f"Reading the photos of {library} ...")
     try:
-        photos = pp.library_photos(path)
+        photos = read_libraries(paths)
     except pp.PowerPhotosError as error:
         fail(str(error))
     wanted = {}
