@@ -78,7 +78,12 @@ def upgrade_command(
     ] = False,
     against: Annotated[
         Optional[str],
-        typer.Option(help="The library whose Photos database version is the reference: a library is upgraded until it has at least that version. The default is the newest version among PowerPhotos' libraries."),
+        typer.Option(
+            envvar="APPLE_PHOTOS_DEFAULT_LIBRARY",
+            help="The library whose Photos database version is the reference: a name from `./apple photos libraries` or the path of a .photoslibrary. "
+            "A library is upgraded until it has at least that version, so give the default library, the one Photos itself keeps current. "
+            "Also read from APPLE_PHOTOS_DEFAULT_LIBRARY.",
+        ),
     ] = None,
     timeout: Annotated[
         float,
@@ -88,7 +93,8 @@ def upgrade_command(
 ) -> None:
     """[macOS only] Upgrade Photos libraries by opening each in Photos in turn.
 
-    Photos upgrades a library when it opens it, and a library must be upgraded before it accepts photos from a newer one. For each
+    Photos upgrades a library when it opens it, and a library must be upgraded before it accepts photos from a newer one. The
+    reference is the version of --against (APPLE_PHOTOS_DEFAULT_LIBRARY), the library Photos itself keeps current. For each
     library of the list (and, with --outdated, each of PowerPhotos' libraries that is behind), Photos is asked to open it; the
     command waits until the library's database has the reference version, lets Photos finish, quits it, and goes on to the
     next. A library that is already current is left alone. Photos must not be open when the command starts. If Photos shows a
@@ -98,38 +104,31 @@ def upgrade_command(
     require_macos()
     if not libraries and not outdated:
         raise typer.BadParameter("name the libraries to upgrade, or give --outdated")
+    if not against:
+        raise typer.BadParameter("the reference version is needed: --against LIBRARY, or APPLE_PHOTOS_DEFAULT_LIBRARY (the library the others are upgraded to match)")
     known = known_libraries()
     targets = wanted_libraries(libraries or [], known)
-    typer.echo(
-        f"Reading the Photos version of each of the {len(known)} libraries in PowerPhotos, to find the newest, which is what each is upgraded to"
-        + (" and which are behind it" if outdated else "") + " ...", err=True,
-    )
-    with ThreadPoolExecutor(max_workers=8) as pool:  # a database on a network share is slow to read: overlap them
-        versions = dict(zip(known, pool.map(lambda path: pp.model_version(path, exact=False), known.values())))
-    if against:
-        reference = versions[against] if against in versions else pp.model_version(need(known, against), exact=False)
-        if reference is None:
-            fail(f"The version of {against} cannot be read, so it cannot be the reference.")
-    else:
-        readable = [version for version in versions.values() if version is not None]
-        if not readable:
-            fail("No library's version can be read.")
-        reference = max(readable)
+    reference_path = [Path(against).expanduser()] if Path(against).expanduser().is_dir() else [need(known, against)]
+    reference = pp.model_version(reference_path[0], exact=True)
+    if reference is None:
+        fail(f"The version of {against} cannot be read, so it cannot be the reference.")
     named = len(targets)
     if outdated:
+        typer.echo(f"Reading the Photos version of each of the {len(known)} libraries in PowerPhotos, to find which are behind version {reference} ...", err=True)
+        with ThreadPoolExecutor(max_workers=8) as pool:  # a database on a network share is slow to read: overlap them
+            versions = dict(zip(known, pool.map(lambda path: pp.model_version(path, exact=False), known.values())))
         have = {path.resolve() for _, path in targets}
         for name, path in known.items():
             if versions[name] is not None and versions[name] < reference and path.resolve() not in have:
                 targets.append((name, path))
                 have.add(path.resolve())
     if not targets:
-        typer.echo(f"Nothing to upgrade: no library is behind version {reference}, the newest of the {len(known)} libraries.")
+        typer.echo(f"Nothing to upgrade: no library is behind version {reference}, that of {against}.")
         return
     dry = is_dry_run(dry_run)
     todo = []
-    reference_from = f"that of {against}" if against else f"the newest of the {len(known)} libraries"
     typer.echo(
-        f"Reference version {reference} ({reference_from}). Checking {len(targets)} librar{'y' if len(targets) == 1 else 'ies'} against it"
+        f"Reference version {reference} (that of {against}). Checking {len(targets)} librar{'y' if len(targets) == 1 else 'ies'} against it"
         + (f": {named} named, {len(targets) - named} more behind it" if outdated else "") + " ...", err=True,
     )
     with ThreadPoolExecutor(max_workers=8) as pool:  # exact: the write-ahead log too, which can mean copying the database
