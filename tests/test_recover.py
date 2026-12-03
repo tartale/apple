@@ -1591,3 +1591,18 @@ def test_a_folder_named_with_brackets_is_a_folder_and_not_a_pattern(mac, tmp_pat
     make_file(odd / "one.heic", "2014-05-05 10:00:00")
     result = runner.invoke(app, ["photos", "import", str(odd), "Source", "--dry-run"])
     assert result.exit_code == 0 and "Imported 0 of 1 missing files" in result.output
+
+
+def test_a_pattern_that_matches_a_folder_and_the_folders_below_it_reads_the_tree_once_whatever_its_depth(mac, monkeypatch, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    deep = tmp_path / "tree" / "a" / "b" / "c" / "d"
+    make_file(deep / "deep.heic", "2014-05-05 10:00:00")
+    make_file(tmp_path / "tree" / "top.heic", "2014-05-06 10:00:00")
+    from apple.photos import folder_photos
+    read = []
+    real = folder_photos.folder_photos
+    monkeypatch.setattr(folder_photos, "folder_photos", lambda folder, *args, **kwargs: read.append(folder) or real(folder, *args, **kwargs))
+    result = runner.invoke(app, ["photos", "import", str(tmp_path / "tree" / "**"), "Source", "--dry-run"])
+    assert "Imported 0 of 2 missing files" in result.output and read == [tmp_path / "tree"]  # the files five levels down too, and the tree once
+    both = runner.invoke(app, ["photos", "import", str(tmp_path / "tree" / "a" / "**"), str(tmp_path / "tree"), "Source", "--dry-run"])
+    assert "Imported 0 of 2 missing files" in both.output and read[1:] == [tmp_path / "tree"]

@@ -348,9 +348,9 @@ def found_row(key: tuple, item: dict, found: Optional[Found]) -> dict:
 
 def expand_sources(sources: List[str]) -> Tuple[Optional[List[Path]], Optional[str]]:
     """What the SOURCE arguments of `import` stand for: (the folders, in order and each once, None) or (None, the list to import,
-    a file or `-`). A folder is a folder; a source with a wildcard (`*`, `?`, `[`, and `**` for any depth) that is not a folder
-    as written stands for the folders it matches, which a shell does for an unquoted pattern but a quoted one, a schedule or a
-    script does not. A list is imported on its own."""
+    a file or `-`). A folder is a folder, read with everything below it at any depth; a source with a wildcard (`*`, `?`, `[`, `**`) that is
+    not a folder as written stands for the folders it matches, which a shell does for an unquoted pattern but a quoted one, a
+    schedule or a script does not. A match inside another match is left out: it is read with the one above. A list is imported on its own."""
     folders: List[Path] = []
     listed: Optional[str] = None
     for text in sources:
@@ -368,10 +368,14 @@ def expand_sources(sources: List[str]) -> Tuple[Optional[List[Path]], Optional[s
             folders.extend(matches)
         else:
             raise typer.BadParameter(f"{text} does not exist: give a folder of photos and videos (or a pattern for folders), or a list (the csv or json of `apple photos find`, or - for stdin)")
+    # a folder is read with everything below it, so one that is inside another of the sources (what `**` matches: the folder and every
+    # folder below it) adds nothing, and reading it again would only repeat the work
+    resolved = [folder.resolve() for folder in folders]
     unique, seen = [], set()
-    for folder in folders:
-        if folder.resolve() not in seen:
-            seen.add(folder.resolve())
+    for folder, real in zip(folders, resolved):
+        inside = any(other != real and other in real.parents for other in resolved)
+        if real not in seen and not inside:
+            seen.add(real)
             unique.append(folder)
     return (unique, None) if listed is None else (None, listed)
 
