@@ -909,23 +909,25 @@ def only_in_left(left: str, right: str, since: Optional[datetime], until: Option
     return rows
 
 
-def folder_listing(folder: str, library: Optional[Path], since: Optional[datetime], until: Optional[datetime], media: Media, match: matching.Mode = matching.TOLERANT, refresh: bool = False, explain: bool = False, library_name: str = "the library", ignore_trash: bool = False,
+def folder_listing(folders: List[Path], library: Optional[Path], since: Optional[datetime], until: Optional[datetime], media: Media, match: matching.Mode = matching.TOLERANT, refresh: bool = False, explain: bool = False, library_name: str = "the library", ignore_trash: bool = False,
                    name_filter: Optional[List[str]] = None, prefer: Prefer = Prefer.none) -> list:
-    """The rows `import` reads for the photo and video files below folder (read again, not from the cache, with refresh), one for each photo, with the path of its file: all
+    """The rows `import` reads for the photo and video files below the folders (each read again, not from the cache, with refresh, and together as one source), one for each photo, with the path of its file: all
     of them, or with a library only those the library lacks (judged as `copy` judges, by the match mode); of
     files that are the same photo under the mode, one."""
     try:
-        data = [folder_photos.folder_photos(Path(folder), refresh=refresh, exif=match.date_source == "exif", dimensions=match.dimensions == "exact", name_filter=name_filter)] + ([pp.library_photos(library)] if library else [])
+        read = [folder_photos.folder_photos(folder, refresh=refresh, exif=match.date_source == "exif", dimensions=match.dimensions == "exact", name_filter=name_filter) for folder in folders]
+        data = [read[0] if len(read) == 1 else pp.merge_photos(read)] + ([pp.library_photos(library)] if library else [])
     except pp.PowerPhotosError as error:
         fail(str(error))
     selected = selected_of(data, since, until, media, name_filter)
     ids = ids_for(match, data, selected, refresh) if library else ids_for(match, data, selected, refresh) + [{}]
-    wanted, replaces = plan_write(data if library else [data[0], None], selected, ids, since, until, media, match, ignore_trash, explain, library_name, prefer, same_as_another=folder)
+    wanted, replaces = plan_write(data if library else [data[0], None], selected, ids, since, until, media, match, ignore_trash, explain, library_name, prefer, same_as_another=str(folders[0]) if len(folders) == 1 else f"the {len(folders)} folders")
     rows = diff_rows(wanted, Counter(), Side.left, DiffSort.date, {"left": set(), "right": set()}, {"left": set(), "right": set()},
                      {"left": data[0], "right": data[0]}, False, {"left": True, "right": False})
     return [
         {"name": row["name"], "date": row["date"], "hidden": False, "shared": False, "identifier": "", "source": "folder",
-         "root": folder, "library": "", "files": row["files"], "replaces": replaces.get((row["date"], row["name"], row["size"]))}
+         "root": next((str(folder) for folder in folders if row["files"] and str(row["files"][0]).startswith(str(folder).rstrip("/") + "/")), str(folders[0])),
+         "library": "", "files": row["files"], "replaces": replaces.get((row["date"], row["name"], row["size"]))}
         for row in rows
     ]
 

@@ -4,6 +4,7 @@ A library keeps a placeholder for a photo whose original it does not hold (a pho
 saved, for one). The places to look are in recover_sources.py; the caller says which to search.
 """
 import csv
+import glob
 import json
 import os
 import shlex
@@ -12,7 +13,7 @@ import time
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, List, Optional
+from typing import Annotated, List, Optional, Tuple
 
 import typer
 
@@ -345,11 +346,42 @@ def found_row(key: tuple, item: dict, found: Optional[Found]) -> dict:
     }
 
 
+def expand_sources(sources: List[str]) -> Tuple[Optional[List[Path]], Optional[str]]:
+    """What the SOURCE arguments of `import` stand for: (the folders, in order and each once, None) or (None, the list to import,
+    a file or `-`). A folder is a folder; a source with a wildcard (`*`, `?`, `[`, and `**` for any depth) that is not a folder
+    as written stands for the folders it matches, which a shell does for an unquoted pattern but a quoted one, a schedule or a
+    script does not. A list is imported on its own."""
+    folders: List[Path] = []
+    listed: Optional[str] = None
+    for text in sources:
+        path = Path(text).expanduser()
+        if text == "-" or path.is_file():
+            if listed is not None or len(sources) > 1:
+                raise typer.BadParameter(f"{text} is a list: a list is imported on its own, not with other sources")
+            listed = text
+        elif path.is_dir():
+            folders.append(path)
+        elif has_wildcard(text):
+            matches = [Path(found) for found in sorted(glob.glob(str(path), recursive=True)) if Path(found).is_dir()]
+            if not matches:
+                raise typer.BadParameter(f"{text} matches no folder")
+            folders.extend(matches)
+        else:
+            raise typer.BadParameter(f"{text} does not exist: give a folder of photos and videos (or a pattern for folders), or a list (the csv or json of `apple photos find`, or - for stdin)")
+    unique, seen = [], set()
+    for folder in folders:
+        if folder.resolve() not in seen:
+            seen.add(folder.resolve())
+            unique.append(folder)
+    return (unique, None) if listed is None else (None, listed)
+
+
 def import_found_command(
-    source: Annotated[
-        str,
+    sources: Annotated[
+        List[str],
         typer.Argument(
-            help="What to import: a folder of photo and video files (a file is its modification time as its capture time in UTC, its "
+            metavar="SOURCE",
+            help="What to import: one or more folders of photo and video files, or patterns for folders (`'/Volumes/icloud/photos/tom/by-date/20*'`, quoted so this command expands it; an unquoted pattern is expanded by the shell into several sources, which also works; `**` matches any depth), read together as one source; a file is its modification time as its capture time in UTC, its "
             "size and its name; --since, --until and --media limit them), or the csv or json (- for stdin) that `apple photos find "
             "--format csv` wrote, whose rows each say where their original is (the source, root, library and files columns; nothing "
             "is searched, and a row with no file is skipped).",
@@ -403,9 +435,8 @@ def import_found_command(
     """
     if since and until and until < since:
         raise typer.BadParameter("--until is before --since")
-    if source != "-" and not Path(source).expanduser().exists():
-        raise typer.BadParameter(f"{source} does not exist: give a folder of photos and videos, or a list (the csv or json of `apple photos find`, or - for stdin)")
-    folder = folder_photos.is_folder(source)
+    folders, source = expand_sources(sources)
+    folder = folders is not None
     if not folder and (all_files or refresh or explain or ignore_trash):
         raise typer.BadParameter("--all, --refresh, --explain and --ignore-trash are for a folder: a list says what to import")
     only_missing = folder and not all_files
@@ -420,8 +451,8 @@ def import_found_command(
     else:
         path = Path("/nonexistent/default.photoslibrary")
     if folder:
-        listed = folder_listing(source, path if only_missing else None, since, until, media, match, refresh, explain, destination, ignore_trash, name, prefer)
-        import_listed(listed, source, destination, path, dry, [], since, until, media, format, name)
+        listed = folder_listing(folders, path if only_missing else None, since, until, media, match, refresh, explain, destination, ignore_trash, name, prefer)
+        import_listed(listed, str(folders[0]) if len(folders) == 1 else f"{len(folders)} folders", destination, path, dry, [], since, until, media, format, name)
         return
     mapping = parse_map(map_paths)
     listed = load_list(source)

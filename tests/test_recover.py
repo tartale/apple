@@ -1527,5 +1527,67 @@ def test_explain_gives_the_sign_of_a_date_and_a_size_that_are_within_the_mode(ma
 def test_import_says_when_the_folder_or_list_does_not_exist(mac, tmp_path):
     for options in ([], ["--all"], ["--refresh"]):
         result = runner.invoke(app, ["photos", "import", str(tmp_path / "nowhere"), "Source", *options])
-        assert result.exit_code == 2 and "does not exist: give a folder of photos and videos, or a list" in " ".join(result.output.replace("│", " ").split())  # the error box wraps
+        assert result.exit_code == 2 and "does not exist: give a folder of photos and videos (or a pattern for folders), or a list" in " ".join(result.output.replace("│", " ").split())  # the error box wraps
         assert "are for a folder" not in result.output
+
+
+def year_folders(tmp_path):
+    """by-date style folders: 2014 and 2015 each with a photo of its own, and 2016, which a pattern for 201[45] leaves out."""
+    for year, name, when in (("2014", "one.heic", "2014-05-05 10:00:00"), ("2015", "two.heic", "2015-05-05 10:00:00"), ("2016", "three.heic", "2016-05-05 10:00:00")):
+        make_file(tmp_path / "by-date" / year / "06" / name, when)
+    return tmp_path / "by-date"
+
+
+def test_import_takes_a_pattern_for_folders_and_reads_the_folders_it_matches_together(mac, monkeypatch, tmp_path):
+    root = year_folders(tmp_path)
+    add_photos(mac.libraries["Source"], [])
+    opened(monkeypatch, mac.libraries["Source"])
+    result = runner.invoke(app, ["photos", "import", str(root / "201[45]"), "Source"])  # a pattern the shell did not expand
+    assert result.exit_code == 0 and "Imported 2 of 2 missing files" in result.output
+    assert mac.calls("import-photos.applescript") == [[[str(root / "2014" / "06" / "one.heic"), str(root / "2015" / "06" / "two.heic")]]]
+    deeper = runner.invoke(app, ["photos", "import", str(root / "**" / "06"), "Source", "--dry-run"])
+    assert "Imported 0 of 3 missing files" in deeper.output  # ** reaches every month folder
+
+
+def test_import_takes_several_folders_as_a_shell_expands_a_pattern(mac, monkeypatch, tmp_path):
+    root = year_folders(tmp_path)
+    add_photos(mac.libraries["Source"], [])
+    opened(monkeypatch, mac.libraries["Source"])
+    result = runner.invoke(app, ["photos", "import", str(root / "2014"), str(root / "2016"), "Source"])
+    assert result.exit_code == 0 and "Imported 2 of 2 missing files" in result.output
+    assert mac.calls("import-photos.applescript") == [[[str(root / "2014" / "06" / "one.heic"), str(root / "2016" / "06" / "three.heic")]]]
+    from apple.photos import folder_photos
+    read = []
+    real = folder_photos.folder_photos
+    monkeypatch.setattr(folder_photos, "folder_photos", lambda folder, *args, **kwargs: read.append(folder.name) or real(folder, *args, **kwargs))
+    once = runner.invoke(app, ["photos", "import", str(root / "2014"), str(root / "201*"), "Source", "--dry-run"])
+    assert "Imported 0 of 3 missing files" in once.output and sorted(read) == ["2014", "2015", "2016"]  # 2014 matched twice and is read once
+
+
+def test_the_folders_of_a_pattern_are_one_source_for_what_the_library_has_and_for_copies(mac, tmp_path):
+    root = year_folders(tmp_path)
+    add_photos(mac.libraries["Source"], [("2015-05-05 10:00:00", 100, "two.heic")])
+    make_file(root / "2016" / "07" / "two.heic", "2015-05-05 10:00:00")  # the same photo in another folder
+    result = runner.invoke(app, ["photos", "import", str(root / "201*"), "Source", "--dry-run"])
+    assert "Imported 0 of 2 missing files" in result.output  # one and three; the two the library has, in either folder, are left out
+    assert "two.heic" not in result.stdout
+
+
+def test_a_pattern_that_matches_no_folder_or_a_list_among_folders_is_a_usage_error(mac, tmp_path):
+    root = year_folders(tmp_path)
+    none = runner.invoke(app, ["photos", "import", str(root / "19*"), "Source"])
+    assert none.exit_code == 2 and "matches no folder" in " ".join(none.output.replace("│", " ").split())
+    listed = tmp_path / "found.csv"
+    listed.write_text("date,name\n")
+    mixed = runner.invoke(app, ["photos", "import", str(root / "2014"), str(listed), "Source"])
+    assert mixed.exit_code == 2 and "a list is imported on its own" in " ".join(mixed.output.replace("│", " ").split())
+    only_files = runner.invoke(app, ["photos", "import", str(root / "2014" / "06" / "*.heic"), "Source"])
+    assert only_files.exit_code == 2 and "matches no folder" in " ".join(only_files.output.replace("│", " ").split())  # files are not folders
+
+
+def test_a_folder_named_with_brackets_is_a_folder_and_not_a_pattern(mac, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    odd = tmp_path / "photos [2014]"
+    make_file(odd / "one.heic", "2014-05-05 10:00:00")
+    result = runner.invoke(app, ["photos", "import", str(odd), "Source", "--dry-run"])
+    assert result.exit_code == 0 and "Imported 0 of 1 missing files" in result.output
