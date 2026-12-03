@@ -3,7 +3,7 @@ from typing import Annotated
 
 import typer
 
-from apple.photos import library_commands, recover
+from apple.photos import library_commands, recover, upgrade_command
 from apple.photos.backup import run as backup_run
 from apple.photos.organize import run as organize_run
 
@@ -38,6 +38,7 @@ def organize(dry_run: DryRun = False) -> None:
 
 
 app.command("libraries")(library_commands.libraries_command)
+app.command("upgrade")(upgrade_command.upgrade_command)
 app.command("diff")(library_commands.diff_command)
 app.command("match")(library_commands.match_command)
 app.command("missing")(recover.missing_command)

@@ -1,0 +1,124 @@
+"""`upgrade`: opens each library of a list in Photos in turn until its database has the reference version."""
+import plistlib
+import sqlite3
+
+import pytest
+from typer.testing import CliRunner
+
+from apple.cli import app
+from apple.photos import powerphotos as pp
+from apple.photos import upgrade_command
+from test_powerphotos import mac, make_library, no_waiting, scratch_root  # noqa: F401
+
+runner = CliRunner()
+
+
+def set_version(library, version):
+    connection = sqlite3.connect(library / "database" / "Photos.sqlite")
+    connection.execute("update Z_METADATA set Z_PLIST = ?", (plistlib.dumps({"PLModelVersion": version}),))
+    connection.commit()
+    connection.close()
+
+
+@pytest.fixture
+def photos(mac, monkeypatch):
+    """A Photos that upgrades a library to the newest version when it opens it, and says which libraries it has open."""
+    monkeypatch.setattr(upgrade_command, "POLL_SECONDS", 0)
+    monkeypatch.setattr(upgrade_command, "QUIT_WAIT_SECONDS", 0)
+    state = {"open": [], "opened": [], "quit": 0, "upgrades": True, "newest": 19607}
+
+    def open_in_photos(path):
+        state["opened"].append(path)
+        state["open"] = [path]
+        if state["upgrades"]:
+            set_version(path, state["newest"])
+
+    def quit_photos():
+        state["quit"] += 1
+        state["open"] = []
+
+    monkeypatch.setattr(pp, "open_in_photos", open_in_photos)
+    monkeypatch.setattr(pp, "quit_photos", quit_photos)
+    monkeypatch.setattr(pp, "libraries_open_in_photos", lambda: list(state["open"]))
+    return state
+
+
+def old_libraries(mac, **versions):
+    for name, version in versions.items():
+        mac.make(name, version)
+
+
+def test_each_library_of_the_list_is_opened_in_photos_in_turn_and_photos_is_quit_after_each(mac, photos):
+    old_libraries(mac, **{"old-a": 15000, "old-b": 16000})
+    result = runner.invoke(app, ["photos", "upgrade", "old-b", "old-a"])
+    assert result.exit_code == 0, result.output
+    assert photos["opened"] == [mac.libraries["old-b"], mac.libraries["old-a"]] and photos["quit"] == 2  # in the order given
+    assert "old-b (1 of 2): version 16000, upgrading in Photos" in result.output and "old-a: upgraded to version 19607" in result.output
+    assert pp.model_version(mac.libraries["old-a"]) == 19607
+
+
+def test_a_library_that_is_current_is_left_alone(mac, photos):
+    old_libraries(mac, **{"old-a": 15000})
+    result = runner.invoke(app, ["photos", "upgrade", "Source", "old-a"])
+    assert "Source: already current (version 19607)" in result.output and photos["opened"] == [mac.libraries["old-a"]]
+
+
+def test_outdated_adds_every_library_that_is_behind_and_a_group_stands_for_its_libraries(mac, photos, monkeypatch):
+    old_libraries(mac, **{"old-a": 15000, "old-b": 16000, "old-c": 17000})
+    monkeypatch.setenv("FAKE_LIBRARIES", "\n".join(
+        f"{n}\t{p}/\t{'Old' if n in ('old-a', 'old-b') else ''}" for n, p in mac.libraries.items()))
+    by_group = runner.invoke(app, ["photos", "upgrade", "Old"])
+    assert [p.name for p in photos["opened"]] == ["old-a.photoslibrary", "old-b.photoslibrary"], by_group.output
+    del photos["opened"][:]
+    rest = runner.invoke(app, ["photos", "upgrade", "--outdated"])
+    assert [p.name for p in photos["opened"]] == ["old-c.photoslibrary"] and rest.exit_code == 0
+
+
+def test_the_reference_is_the_newest_library_or_the_one_given_with_against(mac, photos):
+    old_libraries(mac, **{"old-a": 15000, "mid": 17000})
+    photos["newest"] = 17000
+    result = runner.invoke(app, ["photos", "upgrade", "old-a", "--against", "mid"])
+    assert result.exit_code == 0 and pp.model_version(mac.libraries["old-a"]) == 17000
+    photos["newest"] = 19607
+    old_libraries(mac, **{"old-b": 15000})
+    runner.invoke(app, ["photos", "upgrade", "old-b"])
+    assert pp.model_version(mac.libraries["old-b"]) == 19607  # the newest is photos-2018's 19607
+
+
+def test_a_dry_run_opens_nothing_and_says_what_it_would_upgrade(mac, photos):
+    old_libraries(mac, **{"old-a": 15000})
+    result = runner.invoke(app, ["photos", "upgrade", "old-a", "--dry-run"])
+    assert "old-a: would upgrade from version 15000 to 19607 [dry run]" in result.output and photos["opened"] == [] and photos["quit"] == 0
+
+
+def test_a_library_that_is_not_upgraded_in_time_stops_the_run_and_leaves_photos_open(mac, photos):
+    old_libraries(mac, **{"old-a": 15000, "old-b": 16000})
+    photos["upgrades"] = False
+    result = runner.invoke(app, ["photos", "upgrade", "old-a", "old-b", "--timeout", "0"])
+    assert result.exit_code == 1 and "old-a: not upgraded within 0 minutes; Photos is left open on it" in result.output
+    assert "Not reached: old-b" in result.output and photos["opened"] == [mac.libraries["old-a"]] and photos["quit"] == 0
+
+
+def test_it_refuses_to_start_while_photos_is_open_and_needs_something_to_upgrade(mac, photos):
+    old_libraries(mac, **{"old-a": 15000})
+    photos["open"] = [mac.libraries["Source"]]
+    refused = runner.invoke(app, ["photos", "upgrade", "old-a"])
+    assert refused.exit_code == 1 and "Photos is open on" in refused.output and photos["opened"] == []
+    assert runner.invoke(app, ["photos", "upgrade"]).exit_code == 2
+
+
+def test_a_library_whose_version_cannot_be_read_is_named_and_left_alone(mac, photos, tmp_path):
+    (mac.libraries["photos-2019"] / "database" / "Photos.sqlite").unlink()
+    result = runner.invoke(app, ["photos", "upgrade", "photos-2019"])
+    assert "photos-2019: its version cannot be read" in result.output and photos["opened"] == []
+
+
+def test_it_runs_only_on_a_mac(monkeypatch):
+    from apple import platform as apple_platform
+    monkeypatch.setattr(apple_platform, "is_macos", lambda: False)
+    assert runner.invoke(app, ["photos", "upgrade", "x"]).exit_code != 0
+
+
+def test_nothing_is_done_when_no_library_is_behind(mac, photos):
+    result = runner.invoke(app, ["photos", "upgrade", "--outdated"])
+    assert result.exit_code == 0 and "Nothing to upgrade (reference version 19607)." in result.output and photos["opened"] == []

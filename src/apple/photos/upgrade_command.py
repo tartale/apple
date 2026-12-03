@@ -1,0 +1,154 @@
+"""`apple photos upgrade`: opens each library of a list in Photos, one after another, until Photos has upgraded it."""
+import time
+from pathlib import Path
+from typing import Annotated, List, Optional
+
+import typer
+
+from apple.platform import require_macos
+from apple.photos import powerphotos as pp
+from apple.photos.common import is_dry_run
+from apple.photos.library_commands import fail, group_members, known_libraries, looks_like_a_path, need
+from apple.photos.progress import duration
+
+POLL_SECONDS = 5.0  # between looks at a library Photos is upgrading
+QUIT_WAIT_SECONDS = 120.0  # for Photos to finish and go away after an upgrade
+
+
+def wanted_libraries(arguments: List[str], libraries: dict) -> List[tuple]:
+    """(label, path) for each library the arguments name, in order and each once: a library by its PowerPhotos name (`Name` or
+    `Group/Name`), the path of a .photoslibrary, or a library group, which stands for all its libraries."""
+    found: List[tuple] = []
+    for argument in arguments:
+        if Path(argument).expanduser().is_dir() or looks_like_a_path(argument):
+            path = Path(argument).expanduser()
+            if not path.is_dir():
+                fail(f"{argument} does not exist.")
+            found.append((str(path), path))
+            continue
+        members = group_members(argument)
+        for name in members if members is not None else [argument]:
+            found.append((name, need(libraries, name)))
+    unique, seen = [], set()
+    for label, path in found:
+        if path.resolve() not in seen:
+            seen.add(path.resolve())
+            unique.append((label, path))
+    return unique
+
+
+def upgrade_one(label: str, path: Path, reference: int, timeout: float) -> Optional[int]:
+    """Has Photos open the library until its version reaches reference, then lets Photos finish and quit. Returns the version it
+    ended at, or None when it was not reached in timeout minutes (Photos is then left as it is: it may be waiting for a click)."""
+    pp.open_in_photos(path)
+    started = time.monotonic()
+    deadline = started + timeout * 60
+    looked = 0
+    while True:
+        version = pp.model_version(path, exact=True)
+        if version is not None and version >= reference:
+            break
+        if time.monotonic() >= deadline:
+            return None
+        if looked and looked % max(1, round(60 / POLL_SECONDS)) == 0:
+            typer.echo(
+                f"  still waiting ({duration(time.monotonic() - started)}): {label} is at version {version if version is not None else 'unknown'}, "
+                f"needs {reference}. If Photos asks to upgrade the library, click the button.", err=True,
+            )
+        looked += 1
+        time.sleep(POLL_SECONDS)
+    pp.quit_photos()  # Photos finishes what it is doing before it quits
+    quit_by = time.monotonic() + QUIT_WAIT_SECONDS
+    while pp.libraries_open_in_photos() and time.monotonic() < quit_by:
+        time.sleep(POLL_SECONDS)
+    return pp.model_version(path, exact=True)
+
+
+def upgrade_command(
+    libraries: Annotated[
+        Optional[List[str]],
+        typer.Argument(metavar="LIBRARY", help="The libraries to upgrade, in order: a name from `./apple photos libraries` (`Group/Name` for a library in a library group), the path of a .photoslibrary, or a library group (all its libraries)."),
+    ] = None,
+    outdated: Annotated[
+        bool,
+        typer.Option("--outdated", help="Add every library of PowerPhotos' list that is older than the reference (what `libraries --outdated` lists)."),
+    ] = False,
+    against: Annotated[
+        Optional[str],
+        typer.Option(help="The library whose Photos database version is the reference: a library is upgraded until it has at least that version. The default is the newest version among PowerPhotos' libraries."),
+    ] = None,
+    timeout: Annotated[
+        float,
+        typer.Option(help="Minutes to wait for Photos to upgrade one library before giving up on it and stopping."),
+    ] = 60.0,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Open nothing; say which libraries would be upgraded. Same as DRY_RUN=true.")] = False,
+) -> None:
+    """[macOS only] Upgrade Photos libraries by opening each in Photos in turn.
+
+    Photos upgrades a library when it opens it, and a library must be upgraded before it accepts photos from a newer one. For each
+    library of the list (and, with --outdated, each of PowerPhotos' libraries that is behind), Photos is asked to open it; the
+    command waits until the library's database has the reference version, lets Photos finish, quits it, and goes on to the
+    next. A library that is already current is left alone. Photos must not be open when the command starts. If Photos shows a
+    button to upgrade the library, click it: the command waits (--timeout) and says so about once a minute. A library that
+    is not upgraded in time stops the run (exit 1), and Photos is left open on it.
+    """
+    require_macos()
+    if not libraries and not outdated:
+        raise typer.BadParameter("name the libraries to upgrade, or give --outdated")
+    known = known_libraries()
+    targets = wanted_libraries(libraries or [], known)
+    versions = {name: pp.model_version(path, exact=True) for name, path in known.items()}
+    if against:
+        reference = versions[against] if against in versions else pp.model_version(need(known, against), exact=True)
+        if reference is None:
+            fail(f"The version of {against} cannot be read, so it cannot be the reference.")
+    else:
+        readable = [version for version in versions.values() if version is not None]
+        if not readable:
+            fail("No library's version can be read.")
+        reference = max(readable)
+    if outdated:
+        have = {path.resolve() for _, path in targets}
+        for name, path in known.items():
+            if versions[name] is not None and versions[name] < reference and path.resolve() not in have:
+                targets.append((name, path))
+                have.add(path.resolve())
+    if not targets:
+        typer.echo(f"Nothing to upgrade (reference version {reference}).")
+        return
+    dry = is_dry_run(dry_run)
+    todo = []
+    for label, path in targets:
+        version = pp.model_version(path, exact=True)
+        if version is None:
+            typer.echo(f"{label}: its version cannot be read (not a Photos library?), left alone")
+        elif version >= reference:
+            typer.echo(f"{label}: already current (version {version})")
+        else:
+            todo.append((label, path, version))
+    if dry or not todo:
+        for label, _, version in todo:
+            typer.echo(f"{label}: would upgrade from version {version} to {reference} [dry run]")
+        return
+    try:
+        with pp.one_at_a_time():
+            running = pp.libraries_open_in_photos()
+            if running:
+                fail(f"Photos is open on {', '.join(str(path) for path in running)}: quit Photos, then run this again.")
+            failed = []
+            for number, (label, path, version) in enumerate(todo, 1):
+                typer.echo(f"{label} ({number} of {len(todo)}): version {version}, upgrading in Photos ...")
+                started = time.monotonic()
+                reached = upgrade_one(label, path, reference, timeout)
+                if reached is None:
+                    typer.echo(
+                        f"{label}: not upgraded within {timeout:g} minutes; Photos is left open on it (it may be waiting for you to click to upgrade). "
+                        f"Not reached: {', '.join(name for name, _, _ in todo[number:]) or 'nothing else'}."
+                    )
+                    failed.append(label)
+                    break
+                typer.echo(f"{label}: upgraded to version {reached} ({duration(time.monotonic() - started)})")
+            if failed:
+                raise typer.Exit(1)
+    except pp.Busy as error:
+        fail(str(error))
