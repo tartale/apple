@@ -1606,3 +1606,101 @@ def test_a_pattern_that_matches_a_folder_and_the_folders_below_it_reads_the_tree
     assert "Imported 0 of 2 missing files" in result.output and read == [tmp_path / "tree"]  # the files five levels down too, and the tree once
     both = runner.invoke(app, ["photos", "import", str(tmp_path / "tree" / "a" / "**"), str(tmp_path / "tree"), "Source", "--dry-run"])
     assert "Imported 0 of 2 missing files" in both.output and read[1:] == [tmp_path / "tree"]
+
+
+def many_files(tmp_path, count):
+    folder = tmp_path / "batch-backup"
+    for number in range(count):
+        make_file(folder / f"IMG_{number:04d}.heic", f"2014-05-05 10:{number // 60:02d}:{number % 60:02d}")
+    return folder
+
+
+@pytest.fixture
+def settled(monkeypatch):
+    """Photos settles at once, and the waits for it are counted."""
+    waits = []
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library: waits.append(library) or True)
+    return waits
+
+
+def test_a_folder_is_imported_in_batches_with_a_wait_for_the_library_to_settle_between_them(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 5)
+    opened(monkeypatch, mac.libraries["Source"])
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2"])
+    assert result.exit_code == 0 and "Imported 5 of 5 missing files; 0 errors, 0 skipped" in result.output
+    calls = [[Path(path).name for path in call[0]] for call in mac.calls("import-photos.applescript")]
+    assert calls == [["IMG_0000.heic", "IMG_0001.heic"], ["IMG_0002.heic", "IMG_0003.heic"], ["IMG_0004.heic"]]
+    assert len(settled) == 2  # after the first and the second, not after the last
+    assert "in 3 batches of at most 2" in result.output and "Batch 2 of 3: Photos imported 2 of 2 (4 of 5 photos so far)" in result.output
+
+
+def test_batching_is_the_default_at_five_hundred_and_zero_is_one_go(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    helped = runner.invoke(app, ["photos", "import", "--help"])
+    assert recover_module.BATCH_SIZE == 500 and "[default: 500]" in " ".join(helped.output.replace("│", " ").split())
+    folder = many_files(tmp_path, 4)
+    opened(monkeypatch, mac.libraries["Source"])
+    once = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "0"])
+    assert [len(call[0]) for call in mac.calls("import-photos.applescript")] == [4] and "batches" not in once.output and settled == []
+    del settled[:]
+    default = runner.invoke(app, ["photos", "import", str(folder), "Source", "--all"])  # four files are well under 500: one batch, no wait
+    assert [len(call[0]) for call in mac.calls("import-photos.applescript")][1:] == [4] and settled == []
+
+
+def test_a_dry_run_says_how_many_batches_there_would_be(mac, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 5)
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--dry-run", "--batch-size", "2"])
+    assert "Would import 5 photos in 3 batches of at most 2, waiting for the library to settle after each [dry run]" in result.output
+    assert "batches" not in runner.invoke(app, ["photos", "import", str(folder), "Source", "--dry-run"]).output
+
+
+def test_a_batch_photos_fails_stops_the_run_and_says_the_earlier_ones_are_in(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 5)
+    opened(monkeypatch, mac.libraries["Source"])
+    real = recover_module.import_files
+    calls = []
+
+    def import_files(found, force=False):
+        calls.append(len(found))
+        if len(calls) == 2:
+            raise pp.PowerPhotosError("Photos stopped")
+        return real(found, force)
+
+    monkeypatch.setattr(recover_module, "import_files", import_files)
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2"])
+    assert calls == [2, 2] and result.exit_code == 1
+    assert "Photos failed to import: Photos stopped Stopped with 3 photos not imported; the batches before it are in the library" in " ".join(result.output.split())
+    assert "Imported 2 of 5 missing files; 3 errors, 0 skipped" in result.output
+
+
+def test_a_batch_that_never_settles_is_said_and_the_next_one_goes_anyway(mac, monkeypatch, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 3)
+    opened(monkeypatch, mac.libraries["Source"])
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library: False)
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2"])
+    assert result.exit_code == 0 and "The library was still changing after 30 minutes; going on with the next batch." in result.output
+    assert [len(call[0]) for call in mac.calls("import-photos.applescript")] == [2, 1]
+
+
+def test_the_library_is_settled_when_its_database_has_stayed_as_it_was(monkeypatch, tmp_path):
+    changes = iter([("a",), ("b",), ("c",), ("c",), ("c",), ("c",)])
+    monkeypatch.setattr(recover_module, "database_signature", lambda library: next(changes))
+    clock = {"now": 0.0}
+    monkeypatch.setattr(recover_module.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(recover_module.time, "sleep", lambda seconds: clock.update(now=clock["now"] + seconds))
+    monkeypatch.setattr(recover_module, "SETTLE_QUIET_SECONDS", 4.0)
+    monkeypatch.setattr(recover_module, "SETTLE_POLL_SECONDS", 2.0)
+    assert recover_module.wait_until_settled(tmp_path) is True and clock["now"] == 8.0  # quiet from the third look (at 4) for four seconds
+    always = iter(range(1000))
+    monkeypatch.setattr(recover_module, "database_signature", lambda library: (next(always),))
+    monkeypatch.setattr(recover_module, "SETTLE_MAX_SECONDS", 20.0)
+    assert recover_module.wait_until_settled(tmp_path) is False
+
+
+def test_batches_of_splits_in_order_and_zero_is_one_batch():
+    assert recover_module.batches_of([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]] and recover_module.batches_of([1, 2, 3], 0) == [[1, 2, 3]]
+    assert recover_module.batches_of([], 2) == []

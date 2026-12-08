@@ -32,6 +32,10 @@ MAP_VARIABLE = "APPLE_PHOTOS_RECOVER_MAPPINGS"
 
 
 OPEN_WAIT_SECONDS = 60  # how long Photos is given to open a library before an import gives up
+BATCH_SIZE = 500  # photos handed to Photos in one import, unless --batch-size says otherwise
+SETTLE_QUIET_SECONDS = 10.0  # how long the library's database must stay as it is for Photos to count as done with a batch
+SETTLE_POLL_SECONDS = 2.0
+SETTLE_MAX_SECONDS = 1800.0  # the longest to wait for that, after which the next batch goes anyway
 
 
 def open_in_photos(target: Path) -> bool:
@@ -53,6 +57,39 @@ def open_in_photos(target: Path) -> bool:
             fail(f"Photos did not open {target} (open: {shown}). Open it in Photos yourself (hold Option while starting Photos to choose a library, or double-click it), then run this again.")
         time.sleep(1)
     return True
+
+
+def database_signature(library: Path) -> tuple:
+    """What changes when Photos writes to a library: the modification time and size of its database and its write-ahead log."""
+    found = []
+    for name in ("Photos.sqlite", "Photos.sqlite-wal"):
+        try:
+            status = (library / "database" / name).stat()
+            found.append((status.st_mtime_ns, status.st_size))
+        except OSError:
+            found.append(None)
+    return tuple(found)
+
+
+def wait_until_settled(library: Path) -> bool:
+    """Waits until the library's database has stayed as it is for SETTLE_QUIET_SECONDS, which is Photos being done with what it was
+    given, or SETTLE_MAX_SECONDS. True when it settled."""
+    started = time.monotonic()
+    last, since = database_signature(library), time.monotonic()
+    while True:
+        if time.monotonic() - since >= SETTLE_QUIET_SECONDS:
+            return True
+        if time.monotonic() - started >= SETTLE_MAX_SECONDS:
+            return False
+        time.sleep(SETTLE_POLL_SECONDS)
+        now = database_signature(library)
+        if now != last:
+            last, since = now, time.monotonic()
+
+
+def batches_of(items: list, size: int) -> List[list]:
+    """The items in runs of at most size, in order; size 0 is all of them in one."""
+    return [items[start:start + size] for start in range(0, len(items), size)] if size > 0 else [items]
 
 
 def search_entries(messages: bool, messages_folder: Optional[List[Path]], folders: Optional[List[Path]]) -> list:
@@ -424,6 +461,10 @@ def import_found_command(
     until: Annotated[Optional[datetime], typer.Option(help="Only photos up to and including this date (YYYY-MM-DD).", formats=DateFormat)] = None,
     media: Annotated[Media, typer.Option(help="Photos, videos or both.")] = Media.all,
     format: Annotated[DiffFormat, typer.Option(help="text: aligned columns. csv and json: one record per photo.")] = DiffFormat.text,
+    batch_size: Annotated[
+        int,
+        typer.Option(min=0, help="Import this many photos at a time (a Live Photo's two files are one), asking Photos for one import per batch and waiting for the library to settle after each. 0 imports everything in one go."),
+    ] = BATCH_SIZE,
 ) -> None:
     """Import photo and video files into a library through Photos' own import.
 
@@ -436,6 +477,10 @@ def import_found_command(
     With a folder, only the files the DESTINATION lacks are imported, judged from its database as `copy` judges a library (see
     --diff-mode: by default a photo of the same file name, case ignored, within two hours and 1% of the size is there);
     --all imports every file. A list is imported as it says.
+
+    The photos are imported in batches (--batch-size, 500 by default): Photos is given one batch, the command waits until the
+    library's database has stopped changing, says how far it has got, and gives it the next. A batch Photos fails stops the
+    run: the earlier batches are in the library, and running the same command again imports the rest.
     """
     if since and until and until < since:
         raise typer.BadParameter("--until is before --since")
@@ -456,13 +501,13 @@ def import_found_command(
         path = Path("/nonexistent/default.photoslibrary")
     if folder:
         listed = folder_listing(folders, path if only_missing else None, since, until, media, match, refresh, explain, destination, ignore_trash, name, prefer)
-        import_listed(listed, str(folders[0]) if len(folders) == 1 else f"{len(folders)} folders", destination, path, dry, [], since, until, media, format, name)
+        import_listed(listed, str(folders[0]) if len(folders) == 1 else f"{len(folders)} folders", destination, path, dry, [], since, until, media, format, name, batch_size)
         return
     mapping = parse_map(map_paths)
     listed = load_list(source)
     if prefer != Prefer.none:
         listed = prefer_for_list(listed, mapping, path, prefer, match, since, until, media, name)
-    import_listed(listed, source, destination, path, dry, mapping, since, until, media, format, name)
+    import_listed(listed, source, destination, path, dry, mapping, since, until, media, format, name, batch_size)
 
 
 def prefer_for_list(listed: List[dict], mapping: List[tuple], library: Path, prefer: Prefer, match: matching.Mode,
@@ -508,7 +553,7 @@ def prefer_for_list(listed: List[dict], mapping: List[tuple], library: Path, pre
 
 
 def import_listed(listed: List[dict], list_name: str, target: Optional[str], path: Path, dry: bool, mapping: List[tuple],
-                  since: Optional[datetime], until: Optional[datetime], media: Media, format: DiffFormat, name_filter: Optional[List[str]] = None) -> None:
+                  since: Optional[datetime], until: Optional[datetime], media: Media, format: DiffFormat, name_filter: Optional[List[str]] = None, batch_size: int = BATCH_SIZE) -> None:
     """Import the originals the listed rows (from read_list) say where to find, as import does, into the library target (at
     path) unless dry: a list's rows and a folder's files are imported the same way. list_name is what the rows came from."""
     progress = Progress()
@@ -564,14 +609,25 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
         require_macos()
         opened_here = open_in_photos(path)
         try:
-            progress.line(f"Importing {len(hits)} photos into {target}; Photos shows no progress, so this can take a while ...")
+            plain = [found for found in hits if all(found is not other for other, _ in forced)]
+            runs = batches_of(plain, batch_size)
+            progress.line(
+                f"Importing {len(hits)} photos into {target}" + (f" in {len(runs)} batches of at most {batch_size}" if len(runs) > 1 else "")
+                + "; Photos shows no progress, so this can take a while ..."
+            )
             try:
                 with pp.one_at_a_time():
+                    left = len(plain) + len(forced)
                     try:
-                        plain = [found for found in hits if all(found is not other for other, _ in forced)]
-                        done = import_files(plain) if plain else 0
-                        imported += done
-                        already += max(len(plain) - done, 0)  # Photos had these: they were not missing after all
+                        for number, run in enumerate(runs, 1):
+                            done = import_files(run)
+                            imported += done
+                            already += max(len(run) - done, 0)  # Photos had these: they were not missing after all
+                            left -= len(run)
+                            if len(runs) > 1:
+                                typer.echo(f"Batch {number} of {len(runs)}: Photos imported {done} of {len(run)} ({len(plain) - left} of {len(plain)} photos so far)", err=True)
+                                if number < len(runs) and not wait_until_settled(path):
+                                    typer.echo(f"The library was still changing after {SETTLE_MAX_SECONDS / 60:g} minutes; going on with the next batch.", err=True)
                         if forced:
                             wrote = import_files([found for found, _ in forced], force=True)
                             imported += wrote
@@ -582,14 +638,16 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
                                 errors += len(forced) - wrote
                                 typer.echo(f"Photos imported {wrote} of {len(forced)} preferred files, so nothing was moved to Recently Deleted", err=True)
                     except pp.PowerPhotosError as error:
-                        errors += len(hits)
-                        typer.echo(f"Photos failed to import: {error}", err=True)
+                        errors += left
+                        typer.echo(f"Photos failed to import: {error}" + (f" Stopped with {count(left, 'photo')} not imported; the batches before it are in the library, and running the same command again imports the rest." if imported else ""), err=True)
             except pp.Busy as error:
                 fail(str(error))
         finally:
             if opened_here:  # Photos was not showing this library until this command asked it to, so it is put away again
                 progress.line("Closing Photos ...")
                 pp.quit_photos()
+    if hits and dry and batch_size > 0 and len(hits) > batch_size:
+        typer.echo(f"Would import {len(hits)} photos in {len(batches_of(hits, batch_size))} batches of at most {batch_size}, waiting for the library to settle after each [dry run]", err=True)
     missing = len(rows) - already
     skipped = missing - imported - errors  # no original was found, or the answer was no
     typer.echo(
