@@ -4,7 +4,7 @@ A library keeps a placeholder for a photo whose original it does not hold (a pho
 saved, for one). The places to look are in recover_sources.py; the caller says which to search.
 """
 import csv
-import glob
+import fnmatch
 import json
 import os
 import shlex
@@ -383,6 +383,49 @@ def found_row(key: tuple, item: dict, found: Optional[Found]) -> dict:
     }
 
 
+def subfolders(folder: Path, follow_links: bool = True) -> List[Path]:
+    """The folders directly inside folder, by name; none for one that cannot be read. A folder is told from a file by the directory
+    listing itself, with no further look at each file."""
+    try:
+        with os.scandir(folder) as entries:
+            return sorted((Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=follow_links)), key=lambda path: path.name)
+    except OSError:
+        return []
+
+
+def folders_matching(pattern: str) -> List[Path]:
+    """The folders a pattern for folders stands for. Each part of the path can have `*`, `?` and `[...]`, and a part that is `**` is
+    any number of folders, none included; like a shell's, a wildcard does not match a name that starts with a dot unless the pattern
+    part does, and `**` does not go through links. Only folders are looked at, never the files in them. A `**` at the end is
+    left off: a folder is read with everything below it already, so `folder/**` is `folder`."""
+    pattern = pattern.rstrip("/")
+    while pattern.endswith("/**"):
+        pattern = pattern[:-3].rstrip("/")
+    parts = Path(pattern).parts
+
+    def walk(base: Path, rest: tuple) -> List[Path]:
+        if not rest:
+            return [base]
+        head, tail = rest[0], rest[1:]
+        if head == "**":
+            found = walk(base, tail)
+            for child in subfolders(base, follow_links=False):
+                if not child.name.startswith("."):
+                    found += walk(child, rest)
+            return found
+        if has_wildcard(head):
+            found = []
+            for child in subfolders(base):
+                if fnmatch.fnmatchcase(child.name, head) and (head.startswith(".") or not child.name.startswith(".")):
+                    found += walk(child, tail)
+            return found
+        child = base / head
+        return walk(child, tail) if child.is_dir() else []
+
+    first = 1 if parts and parts[0] == os.sep else 0
+    return walk(Path(os.sep) if first else Path("."), parts[first:])
+
+
 def expand_sources(sources: List[str]) -> Tuple[Optional[List[Path]], Optional[str]]:
     """What the SOURCE arguments of `import` stand for: (the folders, in order and each once, None) or (None, the list to import,
     a file or `-`). A folder is a folder, read with everything below it at any depth; a source with a wildcard (`*`, `?`, `[`, `**`) that is
@@ -399,9 +442,11 @@ def expand_sources(sources: List[str]) -> Tuple[Optional[List[Path]], Optional[s
         elif path.is_dir():
             folders.append(path)
         elif has_wildcard(text):
-            matches = [Path(found) for found in sorted(glob.glob(str(path), recursive=True)) if Path(found).is_dir()]
+            typer.echo(f"Expanding {text} ...", err=True)
+            matches = folders_matching(str(path))
             if not matches:
                 raise typer.BadParameter(f"{text} matches no folder")
+            typer.echo(f"{text} matches {count(len(matches), 'folder')}", err=True)
             folders.extend(matches)
         else:
             raise typer.BadParameter(f"{text} does not exist: give a folder of photos and videos (or a pattern for folders), or a list (the csv or json of `apple photos find`, or - for stdin)")

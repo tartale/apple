@@ -1787,3 +1787,40 @@ def test_csv_for_several_folders_is_one_table(mac, tmp_path):
     result = runner.invoke(app, ["photos", "import", str(one), str(two), "Source", "--dry-run", "--format", "csv"])
     lines = result.stdout.splitlines()
     assert lines[0].startswith("date,size,name") and len(lines) == 3 and sum(1 for line in lines if line.startswith("date,")) == 1
+
+
+def pattern_tree(tmp_path):
+    for folder in ("a/b/c", "a/bb", "ab/c", "x/y/c", ".hidden/c", "a/.dot/c"):
+        (tmp_path / "tree" / folder).mkdir(parents=True)
+    (tmp_path / "tree" / "a" / "file.txt").write_text("x")
+    (tmp_path / "tree" / "c").write_text("a file named like a folder")
+    return tmp_path / "tree"
+
+
+def test_a_pattern_for_folders_matches_as_a_shell_pattern_does_and_only_folders(tmp_path):
+    import glob as globbing
+    root = pattern_tree(tmp_path)
+    for pattern in ("*", "a*", "a*/b*", "*/c", "a/b/c", "[ax]*/*", "?", "*/*/c", "**/c", "**/b*", "a/**/c", ".*/c", "a/*"):
+        wanted = sorted(Path(found) for found in globbing.glob(str(root / pattern), recursive=True) if Path(found).is_dir())
+        assert sorted(set(recover_module.folders_matching(str(root / pattern)))) == wanted, pattern
+
+
+def test_a_trailing_double_star_is_the_folder_itself_and_no_file_is_looked_at(tmp_path, monkeypatch):
+    import glob as globbing
+    root = pattern_tree(tmp_path)
+    monkeypatch.setattr(globbing, "glob", lambda *args, **kwargs: pytest.fail("the tree was globbed"))
+    looked = []
+    real = os.scandir
+    monkeypatch.setattr(os, "scandir", lambda folder: looked.append(Path(folder)) or real(folder))
+    assert recover_module.folders_matching(str(root / "**")) == [root] and recover_module.folders_matching(str(root / "a" / "**" / "**")) == [root / "a"]
+    assert looked == []  # nothing was listed: no walk at all
+    assert recover_module.folders_matching(str(root / "*" / "**")) == [root / "a", root / "ab", root / "x"]
+
+
+def test_a_pattern_says_it_is_being_expanded_and_what_it_matched(mac, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    root = year_folders(tmp_path)
+    result = runner.invoke(app, ["photos", "import", str(root / "201*"), "Source", "--dry-run"])
+    assert f"Expanding {root}/201* ..." in result.output and f"{root}/201* matches 3 folders" in result.output
+    plain = runner.invoke(app, ["photos", "import", str(root / "2014"), "Source", "--dry-run"])
+    assert "Expanding" not in plain.output
