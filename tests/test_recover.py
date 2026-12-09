@@ -1619,7 +1619,7 @@ def many_files(tmp_path, count):
 def settled(monkeypatch):
     """Photos settles at once, and the waits for it are counted."""
     waits = []
-    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library: waits.append(library) or True)
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library, *args: waits.append(library) or True)
     return waits
 
 
@@ -1680,9 +1680,9 @@ def test_a_batch_that_never_settles_is_said_and_the_next_one_goes_anyway(mac, mo
     add_photos(mac.libraries["Source"], [])
     folder = many_files(tmp_path, 3)
     opened(monkeypatch, mac.libraries["Source"])
-    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library: False)
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library, *args: False)
     result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2"])
-    assert result.exit_code == 0 and "The library was still changing after 30 minutes; going on with the next batch." in result.output
+    assert result.exit_code == 0 and "The library was still changing after 5 minutes; going on with the next batch." in result.output
     assert [len(call[0]) for call in mac.calls("import-photos.applescript")] == [2, 1]
 
 
@@ -1697,8 +1697,7 @@ def test_the_library_is_settled_when_its_database_has_stayed_as_it_was(monkeypat
     assert recover_module.wait_until_settled(tmp_path) is True and clock["now"] == 8.0  # quiet from the third look (at 4) for four seconds
     always = iter(range(1000))
     monkeypatch.setattr(recover_module, "database_signature", lambda library: (next(always),))
-    monkeypatch.setattr(recover_module, "SETTLE_MAX_SECONDS", 20.0)
-    assert recover_module.wait_until_settled(tmp_path) is False
+    assert recover_module.wait_until_settled(tmp_path, 1 / 3) is False  # twenty seconds
 
 
 def test_batches_of_splits_in_order_and_zero_is_one_batch():
@@ -1724,7 +1723,7 @@ def importing_updates_the_library(monkeypatch, mac, fail_on=None):
         return len(found)
 
     monkeypatch.setattr(recover_module, "import_files", import_files)
-    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library: True)
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library, *args: True)
     return calls
 
 
@@ -1736,7 +1735,7 @@ def test_a_photo_two_folders_share_is_imported_from_the_first_and_found_in_the_l
     make_file(two / "own.heic", "2014-05-06 10:00:00")
     calls = importing_updates_the_library(monkeypatch, mac)
     waits = []
-    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library: waits.append(library) or True)
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library, *args: waits.append(library) or True)
     opened(monkeypatch, mac.libraries["Source"])
     result = runner.invoke(app, ["photos", "import", str(one), str(two), "Source"])
     assert result.exit_code == 0, result.output
@@ -1772,7 +1771,7 @@ def test_a_file_that_is_gone_when_its_batch_is_reached_is_an_error_for_that_file
     add_photos(mac.libraries["Source"], [])
     folder = many_files(tmp_path, 3)
     opened(monkeypatch, mac.libraries["Source"])
-    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library: (folder / "IMG_0001.heic").unlink(missing_ok=True) or True)  # between the first batch and the second
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library, *args: (folder / "IMG_0001.heic").unlink(missing_ok=True) or True)  # between the first batch and the second
     result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "1"])
     assert result.exit_code == 1 and "1 file not there to import when batch 2 was reached:" in result.output and "IMG_0001.heic" in result.output
     assert [[Path(path).name for path in call[0]] for call in mac.calls("import-photos.applescript")] == [["IMG_0000.heic"], ["IMG_0002.heic"]]
@@ -1824,3 +1823,29 @@ def test_a_pattern_says_it_is_being_expanded_and_what_it_matched(mac, tmp_path):
     assert f"Expanding {root}/201* ..." in result.output and f"{root}/201* matches 3 folders" in result.output
     plain = runner.invoke(app, ["photos", "import", str(root / "2014"), "Source", "--dry-run"])
     assert "Expanding" not in plain.output
+
+
+def test_the_wait_for_the_library_says_it_is_waiting_and_how_long_it_has_been(tmp_path, monkeypatch):
+    always = iter(range(10000))
+    monkeypatch.setattr(recover_module, "database_signature", lambda library: (next(always),))
+    clock = {"now": 0.0}
+    monkeypatch.setattr(recover_module.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(recover_module.time, "sleep", lambda seconds: clock.update(now=clock["now"] + seconds))
+    said = []
+    assert recover_module.wait_until_settled(tmp_path, 3, said.append) is False
+    assert said[0].startswith("Waiting for the library to settle (up to 3 minutes") and said[1:] == [
+        "  the library is still changing (1 of 3 minutes)", "  the library is still changing (2 of 3 minutes)", "  the library is still changing (3 of 3 minutes)"]
+
+
+def test_no_wait_at_all_when_the_timeout_is_zero_and_the_option_reaches_the_wait(mac, monkeypatch, tmp_path):
+    assert recover_module.wait_until_settled(tmp_path, 0) is True
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 3)
+    opened(monkeypatch, mac.libraries["Source"])
+    asked = []
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library, minutes, say: asked.append(minutes) or True)
+    runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "1", "--settle-timeout", "0.5"])
+    assert asked == [0.5, 0.5]
+    del asked[:]
+    runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "1", "--all"])
+    assert asked == [5.0, 5.0]  # the default

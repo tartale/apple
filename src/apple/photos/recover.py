@@ -13,7 +13,7 @@ import time
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, List, NamedTuple, Optional, Tuple
+from typing import Annotated, Callable, List, NamedTuple, Optional, Tuple
 
 import typer
 
@@ -35,7 +35,7 @@ OPEN_WAIT_SECONDS = 60  # how long Photos is given to open a library before an i
 BATCH_SIZE = 500  # photos handed to Photos in one import, unless --batch-size says otherwise
 SETTLE_QUIET_SECONDS = 10.0  # how long the library's database must stay as it is for Photos to count as done with a batch
 SETTLE_POLL_SECONDS = 2.0
-SETTLE_MAX_SECONDS = 1800.0  # the longest to wait for that, after which the next batch goes anyway
+SETTLE_MINUTES = 5.0  # the longest to wait for that, unless --settle-timeout says otherwise, after which the next batch goes anyway
 
 
 def open_in_photos(target: Path) -> bool:
@@ -71,20 +71,28 @@ def database_signature(library: Path) -> tuple:
     return tuple(found)
 
 
-def wait_until_settled(library: Path) -> bool:
+def wait_until_settled(library: Path, minutes: float = SETTLE_MINUTES, say: Optional[Callable[[str], None]] = None) -> bool:
     """Waits until the library's database has stayed as it is for SETTLE_QUIET_SECONDS, which is Photos being done with what it was
-    given, or SETTLE_MAX_SECONDS. True when it settled."""
+    given, or the minutes are up (none at all: no waiting). Photos can go on writing for a long time after an import, so say, if given,
+    is told when the wait starts and about once a minute. True when it settled."""
+    if minutes <= 0:
+        return True
     started = time.monotonic()
-    last, since = database_signature(library), time.monotonic()
+    last, since, told = database_signature(library), time.monotonic(), 0
+    if say:
+        say(f"Waiting for the library to settle (up to {minutes:g} minutes: Photos can go on writing after an import) ...")
     while True:
         if time.monotonic() - since >= SETTLE_QUIET_SECONDS:
             return True
-        if time.monotonic() - started >= SETTLE_MAX_SECONDS:
+        if time.monotonic() - started >= minutes * 60:
             return False
         time.sleep(SETTLE_POLL_SECONDS)
         now = database_signature(library)
         if now != last:
             last, since = now, time.monotonic()
+        if say and int((time.monotonic() - started) // 60) > told:
+            told = int((time.monotonic() - started) // 60)
+            say(f"  the library is still changing ({told} of {minutes:g} minutes)")
 
 
 def batches_of(items: list, size: int) -> List[list]:
@@ -510,6 +518,10 @@ def import_found_command(
         int,
         typer.Option(min=0, help="Import this many photos at a time (a Live Photo's two files are one), asking Photos for one import per batch and waiting for the library to settle after each. 0 imports everything in one go."),
     ] = BATCH_SIZE,
+    settle_timeout: Annotated[
+        float,
+        typer.Option(min=0, help="Minutes to wait, after each batch, for the library to stop changing before the next one goes anyway. 0 does not wait."),
+    ] = SETTLE_MINUTES,
 ) -> None:
     """Import photo and video files into a library through Photos' own import.
 
@@ -524,7 +536,8 @@ def import_found_command(
     --all imports every file. A list is imported as it says.
 
     The photos are imported in batches (--batch-size, 500 by default): Photos is given one batch, the command waits until the
-    library's database has stopped changing, says how far it has got, and gives it the next. A batch Photos fails stops the
+    library's database has stopped changing (at most --settle-timeout minutes, 5 by default, since Photos can go on writing
+    for a long time), says how far it has got, and gives it the next. A batch Photos fails stops the
     run: the earlier batches are in the library, and running the same command again imports the rest.
     """
     if since and until and until < since:
@@ -554,9 +567,9 @@ def import_found_command(
                 if len(folders) > 1:
                     typer.echo(f"Folder {number} of {len(folders)}: {one}", err=True)
                     if totals.imported and not dry:
-                        wait_until_settled(path)  # so that the library's database shows what was just imported
+                        wait_until_settled(path, settle_timeout, lambda text: typer.echo(text, err=True))  # so that the library's database shows what was just imported
                 listed = folder_listing([one], path if only_missing else None, since, until, media, match, refresh, explain, destination, ignore_trash, name, prefer)
-                done = import_listed(listed, str(one), destination, path, dry, [], since, until, media, format, name, batch_size, session, True, format == DiffFormat.text)
+                done = import_listed(listed, str(one), destination, path, dry, [], since, until, media, format, name, batch_size, session, True, format == DiffFormat.text, settle_timeout)
                 totals = totals + done
                 if done.errors and number < len(folders):
                     typer.echo(f"Stopped after folder {number} of {len(folders)}, which had errors; not reached: {', '.join(str(left) for left in folders[number:])}", err=True)
@@ -683,7 +696,7 @@ def finish(totals: Totals, dry: bool) -> None:
 
 def import_listed(listed: List[dict], list_name: str, target: Optional[str], path: Path, dry: bool, mapping: List[tuple],
                   since: Optional[datetime], until: Optional[datetime], media: Media, format: DiffFormat, name_filter: Optional[List[str]] = None, batch_size: int = BATCH_SIZE,
-                  session: Optional[PhotosSession] = None, late_checks: bool = False, show_rows: bool = True) -> Optional[Totals]:
+                  session: Optional[PhotosSession] = None, late_checks: bool = False, show_rows: bool = True, settle_minutes: float = SETTLE_MINUTES) -> Optional[Totals]:
     """Import the originals the listed rows (from read_list) say where to find, as import does, into the library target (at
     path) unless dry: a list's rows and a folder's files are imported the same way. list_name is what the rows came from. session
     is the Photos to use (one is made and put away here without it); late_checks leaves the check that a folder's files exist to
@@ -769,8 +782,8 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
                             left -= len(run)
                             if len(runs) > 1:
                                 typer.echo(f"Batch {number} of {len(runs)}: Photos imported {done} of {len(run)} ({len(plain) - left} of {len(plain)} photos so far)", err=True)
-                                if number < len(runs) and not wait_until_settled(path):
-                                    typer.echo(f"The library was still changing after {SETTLE_MAX_SECONDS / 60:g} minutes; going on with the next batch.", err=True)
+                                if number < len(runs) and not wait_until_settled(path, settle_minutes, lambda text: typer.echo(text, err=True)):
+                                    typer.echo(f"The library was still changing after {settle_minutes:g} minutes; going on with the next batch.", err=True)
                         if forced:
                             wrote = import_files([found for found, _ in forced], force=True)
                             imported += wrote
