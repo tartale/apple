@@ -1638,7 +1638,7 @@ def test_a_folder_is_imported_in_batches_with_a_wait_for_the_library_to_settle_b
 def test_batching_is_the_default_at_five_hundred_and_zero_is_one_go(mac, monkeypatch, tmp_path, settled):
     add_photos(mac.libraries["Source"], [])
     helped = runner.invoke(app, ["photos", "import", "--help"])
-    assert recover_module.BATCH_SIZE == 500 and "[default: 500]" in " ".join(helped.output.replace("│", " ").split())
+    assert recover_module.BATCH_SIZE == "500" and "[default: 500]" in " ".join(helped.output.replace("│", " ").split())
     folder = many_files(tmp_path, 4)
     opened(monkeypatch, mac.libraries["Source"])
     once = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "0"])
@@ -1652,7 +1652,7 @@ def test_a_dry_run_says_how_many_batches_there_would_be(mac, tmp_path):
     add_photos(mac.libraries["Source"], [])
     folder = many_files(tmp_path, 5)
     result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--dry-run", "--batch-size", "2"])
-    assert "Would import 5 photos in 3 batches of at most 2, waiting for the library to settle after each [dry run]" in result.output
+    assert "Would import 5 photos in 3 batches of at most 2 photos, waiting for the library to settle after each [dry run]" in result.output
     assert "batches" not in runner.invoke(app, ["photos", "import", str(folder), "Source", "--dry-run"]).output
 
 
@@ -1700,9 +1700,17 @@ def test_the_library_is_settled_when_its_database_has_stayed_as_it_was(monkeypat
     assert recover_module.wait_until_settled(tmp_path, 1 / 3) is False  # twenty seconds
 
 
-def test_batches_of_splits_in_order_and_zero_is_one_batch():
-    assert recover_module.batches_of([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]] and recover_module.batches_of([1, 2, 3], 0) == [[1, 2, 3]]
-    assert recover_module.batches_of([], 2) == []
+def test_batches_of_splits_in_order_and_no_limit_is_one_batch():
+    from apple.photos.recover_sources import Found
+    items = [Found("folder", [f"/{n}"], size) for n, size in enumerate((5, 5, 5, 5, 5))]
+    sizes = lambda runs: [[found.files[0][1:] for found in run] for run in runs]  # noqa: E731
+    assert sizes(recover_module.batches_of(items, recover_module.BatchLimit(photos=2))) == [["0", "1"], ["2", "3"], ["4"]]
+    assert len(recover_module.batches_of(items, recover_module.BatchLimit())) == 1 and recover_module.batches_of([], recover_module.BatchLimit(photos=2)) == []
+    assert sizes(recover_module.batches_of(items, recover_module.BatchLimit(bytes=12))) == [["0", "1"], ["2", "3"], ["4"]]  # two fit in 12 bytes, three do not
+    mixed = [Found("folder", [f"/{n}"], size) for n, size in enumerate((3, 30, 3, 3))]
+    assert sizes(recover_module.batches_of(mixed, recover_module.BatchLimit(bytes=10))) == [["0"], ["1"], ["2", "3"]]  # a photo over the size is a batch of its own
+    both = recover_module.BatchLimit(photos=1, bytes=100)
+    assert len(recover_module.batches_of(items, both)) == 5
 
 
 def importing_updates_the_library(monkeypatch, mac, fail_on=None):
@@ -1849,3 +1857,26 @@ def test_no_wait_at_all_when_the_timeout_is_zero_and_the_option_reaches_the_wait
     del asked[:]
     runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "1", "--all"])
     assert asked == [5.0, 5.0]  # the default
+
+
+def test_the_batch_size_is_a_number_of_photos_or_a_size(mac):
+    assert recover_module.parse_batch_size("500") == recover_module.BatchLimit(photos=500)
+    assert recover_module.parse_batch_size(" 20GB ") == recover_module.BatchLimit(bytes=20 * 10**9)
+    assert recover_module.parse_batch_size("1.5 tb") == recover_module.BatchLimit(bytes=15 * 10**11) and recover_module.parse_batch_size("0") == recover_module.BatchLimit()
+    assert str(recover_module.BatchLimit(photos=500)) == "500 photos" and str(recover_module.BatchLimit(bytes=20 * 10**9)) == "20.0 GB"
+    for bad in ("many", "-5", "20 gigs"):
+        result = runner.invoke(app, ["photos", "import", "x", "Source", "--batch-size", bad])
+        assert result.exit_code == 2 and "is not a number of photos, such as 500, or a size, such as 20GB" in " ".join(result.output.replace("│", " ").split()), bad
+
+
+def test_a_folder_is_imported_in_batches_of_a_size(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = tmp_path / "sized"
+    for number, size in enumerate((100, 100, 100, 100, 100)):
+        make_file(folder / f"IMG_{number:04d}.heic", f"2014-05-05 10:00:{number:02d}", size)
+    opened(monkeypatch, mac.libraries["Source"])
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "250B"])
+    assert result.exit_code == 0, result.output
+    assert [len(call[0]) for call in mac.calls("import-photos.applescript")] == [2, 2, 1] and "in 3 batches of at most 250 B" in result.output
+    dry = runner.invoke(app, ["photos", "import", str(folder), "Source", "--dry-run", "--batch-size", "300B"])
+    assert "Would import 5 photos in 2 batches of at most 300 B" in dry.output

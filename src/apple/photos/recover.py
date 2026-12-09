@@ -17,7 +17,7 @@ from typing import Annotated, Callable, List, NamedTuple, Optional, Tuple
 
 import typer
 
-from apple.photos import folder_photos, matching
+from apple.photos import folder_photos, matching, split_plan
 from apple.photos import powerphotos as pp
 from apple.photos.common import is_dry_run
 from apple.photos.progress import Progress, duration
@@ -32,7 +32,7 @@ MAP_VARIABLE = "APPLE_PHOTOS_RECOVER_MAPPINGS"
 
 
 OPEN_WAIT_SECONDS = 60  # how long Photos is given to open a library before an import gives up
-BATCH_SIZE = 500  # photos handed to Photos in one import, unless --batch-size says otherwise
+BATCH_SIZE = "500"  # photos handed to Photos in one import, unless --batch-size says otherwise
 SETTLE_QUIET_SECONDS = 10.0  # how long the library's database must stay as it is for Photos to count as done with a batch
 SETTLE_POLL_SECONDS = 2.0
 SETTLE_MINUTES = 5.0  # the longest to wait for that, unless --settle-timeout says otherwise, after which the next batch goes anyway
@@ -95,9 +95,41 @@ def wait_until_settled(library: Path, minutes: float = SETTLE_MINUTES, say: Opti
             say(f"  the library is still changing ({told} of {minutes:g} minutes)")
 
 
-def batches_of(items: list, size: int) -> List[list]:
-    """The items in runs of at most size, in order; size 0 is all of them in one."""
-    return [items[start:start + size] for start in range(0, len(items), size)] if size > 0 else [items]
+class BatchLimit(NamedTuple):
+    """How much goes into one batch of an import: at most this many photos, or at most this many bytes (0: no limit of that kind)."""
+    photos: int = 0
+    bytes: int = 0
+
+    def __str__(self) -> str:
+        return f"{self.photos} photos" if self.photos else split_plan.format_size(self.bytes) if self.bytes else "no limit"
+
+
+def parse_batch_size(text: str) -> BatchLimit:
+    """A number of photos (`500`) or a size (`20GB`, decimal units) from --batch-size; 0 is no limit."""
+    text = text.strip()
+    if text.isdigit():
+        return BatchLimit(photos=int(text))
+    try:
+        return BatchLimit(bytes=split_plan.parse_size(text))
+    except ValueError:
+        raise typer.BadParameter(f"{text!r} is not a number of photos, such as 500, or a size, such as 20GB")
+
+
+def batches_of(items: List[Found], limit: BatchLimit) -> List[list]:
+    """The items in runs, in order, each holding at most limit.photos items and at most limit.bytes bytes (by each item's size; one
+    bigger than that is a run of its own). With no limit, all of them in one."""
+    if not limit.photos and not limit.bytes:
+        return [items] if items else []
+    runs: List[list] = []
+    held = 0
+    for item in items:
+        full = runs and ((limit.photos and len(runs[-1]) >= limit.photos) or (limit.bytes and held + item.size > limit.bytes))
+        if not runs or full:
+            runs.append([])
+            held = 0
+        runs[-1].append(item)
+        held += item.size
+    return runs
 
 
 def search_entries(messages: bool, messages_folder: Optional[List[Path]], folders: Optional[List[Path]]) -> list:
@@ -515,8 +547,8 @@ def import_found_command(
     media: Annotated[Media, typer.Option(help="Photos, videos or both.")] = Media.all,
     format: Annotated[DiffFormat, typer.Option(help="text: aligned columns. csv and json: one record per photo.")] = DiffFormat.text,
     batch_size: Annotated[
-        int,
-        typer.Option(min=0, help="Import this many photos at a time (a Live Photo's two files are one), asking Photos for one import per batch and waiting for the library to settle after each. 0 imports everything in one go."),
+        str,
+        typer.Option(help="Import this much at a time, asking Photos for one import per batch and waiting for the library to settle after each: a number of photos (500; a Live Photo's two files are one) or a size (20GB, decimal units, by the size of each photo's own file, so a Live Photo's video is not counted). A photo bigger than the size is a batch of its own. 0 imports everything in one go."),
     ] = BATCH_SIZE,
     settle_timeout: Annotated[
         float,
@@ -542,6 +574,7 @@ def import_found_command(
     """
     if since and until and until < since:
         raise typer.BadParameter("--until is before --since")
+    limit = parse_batch_size(batch_size)
     folders, source = expand_sources(sources)
     folder = folders is not None
     if not folder and (all_files or refresh or explain or ignore_trash):
@@ -569,7 +602,7 @@ def import_found_command(
                     if totals.imported and not dry:
                         wait_until_settled(path, settle_timeout, lambda text: typer.echo(text, err=True))  # so that the library's database shows what was just imported
                 listed = folder_listing([one], path if only_missing else None, since, until, media, match, refresh, explain, destination, ignore_trash, name, prefer)
-                done = import_listed(listed, str(one), destination, path, dry, [], since, until, media, format, name, batch_size, session, True, format == DiffFormat.text, settle_timeout)
+                done = import_listed(listed, str(one), destination, path, dry, [], since, until, media, format, name, limit, session, True, format == DiffFormat.text, settle_timeout)
                 totals = totals + done
                 if done.errors and number < len(folders):
                     typer.echo(f"Stopped after folder {number} of {len(folders)}, which had errors; not reached: {', '.join(str(left) for left in folders[number:])}", err=True)
@@ -584,7 +617,7 @@ def import_found_command(
     listed = load_list(source)
     if prefer != Prefer.none:
         listed = prefer_for_list(listed, mapping, path, prefer, match, since, until, media, name)
-    done = import_listed(listed, source, destination, path, dry, mapping, since, until, media, format, name, batch_size)
+    done = import_listed(listed, source, destination, path, dry, mapping, since, until, media, format, name, limit)
     if done is not None:
         finish(done, dry)
 
@@ -695,7 +728,7 @@ def finish(totals: Totals, dry: bool) -> None:
 
 
 def import_listed(listed: List[dict], list_name: str, target: Optional[str], path: Path, dry: bool, mapping: List[tuple],
-                  since: Optional[datetime], until: Optional[datetime], media: Media, format: DiffFormat, name_filter: Optional[List[str]] = None, batch_size: int = BATCH_SIZE,
+                  since: Optional[datetime], until: Optional[datetime], media: Media, format: DiffFormat, name_filter: Optional[List[str]] = None, batch_size: BatchLimit = BatchLimit(photos=500),
                   session: Optional[PhotosSession] = None, late_checks: bool = False, show_rows: bool = True, settle_minutes: float = SETTLE_MINUTES) -> Optional[Totals]:
     """Import the originals the listed rows (from read_list) say where to find, as import does, into the library target (at
     path) unless dry: a list's rows and a folder's files are imported the same way. list_name is what the rows came from. session
@@ -801,7 +834,7 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
         finally:
             if own_session:
                 session.close()
-    if hits and dry and batch_size > 0 and len(hits) > batch_size:
+    if hits and dry and len(batches_of(hits, batch_size)) > 1:
         typer.echo(f"Would import {len(hits)} photos in {len(batches_of(hits, batch_size))} batches of at most {batch_size}, waiting for the library to settle after each [dry run]", err=True)
     return Totals(rows, already, imported, errors, bool(hits))
 
