@@ -1911,11 +1911,28 @@ def test_stage_dir_must_be_empty_and_is_not_made_by_a_dry_run(mac, tmp_path):
     add_photos(mac.libraries["Source"], [])
     folder = many_files(tmp_path, 2)
     used = tmp_path / "used"
-    (used / "batch-0001").mkdir(parents=True)
+    used.mkdir()
+    (used / "notes.txt").write_text("not a batch")
     refused = runner.invoke(app, ["photos", "import", str(folder), "Source", "--stage-dir", str(used)])
-    assert refused.exit_code != 0 and "is not empty" in " ".join(refused.output.replace("│", " ").split())
+    assert refused.exit_code != 0 and "which is not a batch" in " ".join(refused.output.replace("│", " ").split())
     fresh = tmp_path / "fresh"
     dry = runner.invoke(app, ["photos", "import", str(folder), "Source", "--stage-dir", str(fresh), "--dry-run"])
     assert dry.exit_code == 0 and not fresh.exists()
     with_prefer = runner.invoke(app, ["photos", "import", str(folder), "Source", "--stage-dir", str(fresh), "--prefer", "larger"])
     assert with_prefer.exit_code != 0 and not fresh.exists()
+
+
+def test_stage_dir_goes_on_from_the_batches_an_earlier_run_made(mac, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 5)
+    stage = tmp_path / "stage"
+    first = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2", "--stage-dir", str(stage)])
+    assert first.exit_code == 0
+    (stage / "batch-0003" / "IMG_0004.heic").unlink()  # the run was cut off in the middle of its last batch
+    for number in (5, 6):
+        make_file(folder / f"IMG_{number:04d}.heic", f"2014-05-05 10:00:{number:02d}")
+    again = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2", "--stage-dir", str(stage)])
+    assert again.exit_code == 0 and "4 photos already linked" in again.output and "Linked 3 of 7 missing files" in again.output
+    batches = {entry.name: sorted(link.name for link in entry.iterdir()) for entry in sorted(stage.iterdir())}
+    assert batches["batch-0004"] == ["IMG_0004.heic", "IMG_0005.heic"] and batches["batch-0005"] == ["IMG_0006.heic"] and batches["batch-0003"] == []
+    assert sorted(batches) == [f"batch-000{number}" for number in range(1, 6)]

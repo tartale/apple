@@ -548,7 +548,7 @@ def import_found_command(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Import nothing; report what would be imported. Same as DRY_RUN=true.")] = False,
     stage_dir: Annotated[
         Optional[Path],
-        typer.Option("--stage-dir", help="Do not import: make a folder here for each batch (batch-0001, batch-0002, ...) with a link to each of its files, to import into Photos yourself, a batch at a time. The folder must be empty or not exist yet. Not with --prefer."),
+        typer.Option("--stage-dir", help="Do not import: make a folder here for each batch (batch-0001, batch-0002, ...) with a link to each of its files, to import into Photos yourself, a batch at a time. The folder may hold the batches of an earlier run, which are gone on from (files already linked are left out). Not with --prefer."),
     ] = None,
     name: NameOption = None,
     since: Annotated[Optional[datetime], typer.Option(help="Only photos from this date on (YYYY-MM-DD).", formats=DateFormat)] = None,
@@ -844,9 +844,14 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
             if not stage:
                 session.ensure()
             plain = [found for found in hits if all(found is not other for other, _ in forced)]
+            if stage:
+                new = [found for found in plain if not stage.is_linked(found)]
+                if len(new) < len(plain):
+                    progress.line(f"{count(len(plain) - len(new), 'photo')} already linked in {stage.folder}, from an earlier run; they are left as they are")
+                plain = new
             runs = batches_of(plain, batch_size)
             progress.line(
-                (f"Linking {len(hits)} photos in {stage.folder}" if stage else f"Importing {len(hits)} photos into {target}")
+                (f"Linking {len(plain)} photos in {stage.folder}" if stage else f"Importing {len(hits)} photos into {target}")
                 + (f" in {len(runs)} batches of at most {batch_size}" if len(runs) > 1 else "")
                 + ("" if stage else "; Photos shows no progress, so this can take a while ...")
             )
