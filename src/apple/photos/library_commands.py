@@ -521,7 +521,10 @@ def ids_for(match: matching.Mode, data: list, selected: list, refresh: bool = Fa
     stored = [d.ids for d in data]
     if match.content != "identical":
         return stored
-    hashed = content_hash.content_ids(data, selected, refresh, kind=matching.IMAGE if match.metadata == "ignore" else content_hash.KIND)
+    try:
+        hashed = content_hash.content_ids(data, selected, refresh, kind=matching.IMAGE if match.metadata == "ignore" else content_hash.KIND)
+    except content_hash.Unresponsive as error:
+        fail(str(error))
     return [merged_ids(stored[index], hashed[index]) for index in range(len(data))]
 
 

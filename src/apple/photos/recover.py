@@ -35,6 +35,9 @@ OPEN_WAIT_SECONDS = 60  # how long Photos is given to open a library before an i
 BATCH_SIZE = "500"  # photos handed to Photos in one import, unless --batch-size says otherwise
 SETTLE_QUIET_SECONDS = 10.0  # how long the library's database must stay as it is for Photos to count as done with a batch
 SETTLE_POLL_SECONDS = 2.0
+IMPORT_BASE_SECONDS = 120  # what Photos is given to import a batch before its size counts: a batch that takes longer than the time
+IMPORT_SECONDS_PER_FILE = 2  # for its size is stuck, not slow (Photos shows "Importing 1 of N" and goes no further)
+IMPORT_BYTES_PER_SECOND = 5_000_000  # the slowest rate an import is expected to run at (a share over a slow network)
 SETTLE_MINUTES = 5.0  # the longest to wait for that, unless --settle-timeout says otherwise, after which the next batch goes anyway
 
 
@@ -695,11 +698,44 @@ class PhotosSession:
             self.opened_here = open_in_photos(self.path)
             self.ready = True
 
+    def reopen_after_hang(self) -> None:
+        """Ends a Photos that is stuck in an import and opens the library in a new one."""
+        Progress().line("Photos is stuck; ending it and opening the library again ...")
+        pp.kill_photos()
+        deadline = time.monotonic() + OPEN_WAIT_SECONDS
+        while pp.photos_running() and time.monotonic() < deadline:
+            time.sleep(1)
+        if pp.photos_running():
+            fail("Photos is still running after it was ended; force-quit it (Apple menu, Force Quit), then run this again.")
+        open_in_photos(self.path)
+
     def close(self) -> None:
         if self.opened_here:  # Photos was not showing this library until this command asked it to, so it is put away again
             Progress().line("Closing Photos ...")
             pp.quit_photos()
         self.opened_here = self.ready = False
+
+
+def import_timeout(found: List[Found]) -> int:
+    """Seconds Photos is given for an import of found: a base, and more for each file and for each byte."""
+    return int(IMPORT_BASE_SECONDS + IMPORT_SECONDS_PER_FILE * len(found) + sum(item.size for item in found) / IMPORT_BYTES_PER_SECOND)
+
+
+def import_unstuck(found: List[Found], session: PhotosSession, skipped: List[Found]) -> int:
+    """import_files for found, within import_timeout. A Photos that does not finish is ended and opened again, and found is imported
+    in halves until the photo it cannot import is alone: that one is added to skipped and the rest are imported. Returns how many
+    items Photos imported (those it already had from the attempt that timed out are found again by its duplicate check)."""
+    try:
+        return import_files(found, timeout=import_timeout(found))
+    except pp.PowerPhotosError as error:
+        if error.number != -1712:
+            raise
+    session.reopen_after_hang()
+    if len(found) == 1:
+        skipped.append(found[0])
+        return 0
+    middle = len(found) // 2
+    return import_unstuck(found[:middle], session, skipped) + import_unstuck(found[middle:], session, skipped)
 
 
 def present(found: List[Found]) -> Tuple[List[Found], List[Found], List[str]]:
@@ -782,6 +818,7 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
     if denied:
         typer.echo(f"{len(denied)} file{'' if len(denied) == 1 else 's'} cannot be read (permission denied), so nothing was imported for them:\n" + "\n".join(f"  {path}" for path in denied), err=True)
     imported = already = 0
+    skipped: List[Found] = []
     errors = len(denied)
     if forced:
         typer.echo(f"{'Would write' if dry else 'Writing'} {count(len(forced), 'preferred file')} beside the photos they are preferred to, and {'would move' if dry else 'moving'} those to Recently Deleted:", err=True)
@@ -809,14 +846,18 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
                                 left -= len(gone) + len(unreadable)
                                 if gone or unreadable:
                                     typer.echo(f"{count(len(gone) + len(unreadable), 'file')} not there to import when batch {number} was reached:\n" + "\n".join([f"  {item.files[0]}" for item in gone] + [f"  {path_}" for path_ in unreadable]), err=True)
-                            done = import_files(run) if run else 0
+                            before = len(skipped)
+                            done = import_unstuck(run, session, skipped) if run else 0
                             imported += done
-                            already += max(len(run) - done, 0)  # Photos had these: they were not missing after all
+                            errors += len(skipped) - before
+                            already += max(len(run) - done - (len(skipped) - before), 0)  # Photos had these: they were not missing after all
                             left -= len(run)
                             if len(runs) > 1:
                                 typer.echo(f"Batch {number} of {len(runs)}: Photos imported {done} of {len(run)} ({len(plain) - left} of {len(plain)} photos so far)", err=True)
                                 if number < len(runs) and not wait_until_settled(path, settle_minutes, lambda text: typer.echo(text, err=True)):
                                     typer.echo(f"The library was still changing after {settle_minutes:g} minutes; going on with the next batch.", err=True)
+                        if skipped:
+                            typer.echo(f"Photos got stuck importing {count(len(skipped), 'photo')}, which were skipped; import them on their own to see which ones Photos cannot import:\n" + "\n".join(f"  {path_}" for item in skipped for path_ in item.files), err=True)
                         if forced:
                             wrote = import_files([found for found, _ in forced], force=True)
                             imported += wrote

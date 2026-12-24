@@ -395,6 +395,18 @@ def quit_photos() -> None:
         pass
 
 
+def kill_photos() -> None:
+    """Ends Photos at once, and the photolibraryd daemon that does its library work (macOS starts it again), for a Photos that is stuck
+    in an import and so will not quit when asked (`killall` matches the exact name)."""
+    subprocess.run(["killall", "-9", "Photos"], capture_output=True, check=False)  # a stuck Photos ignores the polite signal
+    subprocess.run(["killall", "photolibraryd"], capture_output=True, check=False)
+
+
+def photos_running() -> bool:
+    """Whether a Photos process exists, hung or not (asking Photos itself gets no answer from one that is hung)."""
+    return subprocess.run(["pgrep", "-x", "Photos"], capture_output=True, check=False).returncode == 0
+
+
 @contextmanager
 def one_at_a_time() -> Iterator[None]:
     """Holds a lock for the whole operation; the system drops it if this process dies. Raises Busy if it is taken."""

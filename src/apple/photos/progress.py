@@ -1,6 +1,8 @@
 """Progress for long commands, written to stderr so that what a command prints on stdout stays clean."""
+import shutil
 import sys
 import time
+from typing import Optional
 
 
 class Progress:
@@ -16,23 +18,37 @@ class Progress:
         self.terminal = bool(getattr(self.stream, "isatty", lambda: False)())
         self.last = 0.0
         self.width = 0
+        self.two_lines = False
 
-    def update(self, text: str) -> None:
+    def update(self, text: str, always: bool = False, detail: Optional[str] = None) -> None:
+        """always shows the status on a terminal even if one was shown a moment ago, for a status that names what is being waited
+        on: when that call does not return, the status shown is the one that names it. On a terminal detail is shown under the
+        status (cut to fit the line); a log has the status alone."""
         now = time.monotonic()
-        if now - self.last < (0.2 if self.terminal else self.interval):
+        if now - self.last < (0 if always and self.terminal else 0.2 if self.terminal else self.interval):
             return
         self.last = now
         if self.terminal:
             self.stream.write("\r" + text.ljust(self.width))
             self.width = len(text)
+            self.two_lines = detail is not None
+            if detail is not None:
+                self.stream.write("\n" + self.fit(detail) + "\x1b[K\x1b[A\r")  # the second line, then back to the start of the first
         else:
             self.stream.write(text + "\n")
         self.stream.flush()
 
+    @staticmethod
+    def fit(path: str) -> str:
+        """path cut to fit a terminal line, with its start cut off (its end is the file name)."""
+        room = shutil.get_terminal_size().columns - 1
+        return path if len(path) <= room else "…" + path[-max(room - 1, 1):]
+
     def line(self, text: str) -> None:
         if self.terminal and self.width:
-            self.stream.write("\r" + " " * self.width + "\r")
+            self.stream.write("\r" + " " * self.width + ("\n\x1b[2K\x1b[A" if self.two_lines else "") + "\r")
             self.width = 0
+            self.two_lines = False
         self.stream.write(text + "\n")
         self.stream.flush()
         self.last = time.monotonic()
