@@ -1880,3 +1880,42 @@ def test_a_folder_is_imported_in_batches_of_a_size(mac, monkeypatch, tmp_path, s
     assert [len(call[0]) for call in mac.calls("import-photos.applescript")] == [2, 2, 1] and "in 3 batches of at most 250 B" in result.output
     dry = runner.invoke(app, ["photos", "import", str(folder), "Source", "--dry-run", "--batch-size", "300B"])
     assert "Would import 5 photos in 2 batches of at most 300 B" in dry.output
+
+
+def test_stage_dir_links_each_batch_into_a_folder_and_does_not_touch_photos(mac, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 5)
+    stage = tmp_path / "stage"
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2", "--stage-dir", str(stage)])
+    assert result.exit_code == 0 and "Linked 5 of 5 missing files; 0 errors, 0 skipped" in result.output
+    batches = {entry.name: sorted(link.name for link in entry.iterdir()) for entry in sorted(stage.iterdir())}
+    assert batches == {"batch-0001": ["IMG_0000.heic", "IMG_0001.heic"], "batch-0002": ["IMG_0002.heic", "IMG_0003.heic"], "batch-0003": ["IMG_0004.heic"]}
+    link = stage / "batch-0001" / "IMG_0000.heic"
+    assert link.is_symlink() and link.resolve() == (folder / "IMG_0000.heic").resolve()
+    assert mac.calls("import-photos.applescript") == [] and settled == []  # no Photos, no waiting for it
+    assert "Batch 2 of 3: 2 photos linked in" in result.output
+
+
+def test_stage_dir_gives_two_files_of_one_name_in_a_batch_different_names_and_keeps_a_live_photo_pair_together(mac, tmp_path):
+    from apple.photos.recover_sources import Found
+    from apple.photos.stage import Stage
+    for name in ("a/IMG_1.heic", "a/IMG_1.mov", "b/IMG_1.heic", "b/IMG_1.mov", "c/img_1.HEIC"):
+        make_file(tmp_path / name, "2014-05-05 10:00:00")
+    stage = Stage(tmp_path / "stage")
+    found = [Found("folder", [str(tmp_path / "a/IMG_1.heic"), str(tmp_path / "a/IMG_1.mov")], 1), Found("folder", [str(tmp_path / "b/IMG_1.heic"), str(tmp_path / "b/IMG_1.mov")], 1), Found("folder", [str(tmp_path / "c/img_1.HEIC")], 1)]
+    assert stage.batch(found) == 3
+    assert sorted(entry.name for entry in stage.last.iterdir()) == ["IMG_1-2.heic", "IMG_1-2.mov", "IMG_1.heic", "IMG_1.mov", "img_1-3.HEIC"]
+
+
+def test_stage_dir_must_be_empty_and_is_not_made_by_a_dry_run(mac, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 2)
+    used = tmp_path / "used"
+    (used / "batch-0001").mkdir(parents=True)
+    refused = runner.invoke(app, ["photos", "import", str(folder), "Source", "--stage-dir", str(used)])
+    assert refused.exit_code != 0 and "is not empty" in " ".join(refused.output.replace("│", " ").split())
+    fresh = tmp_path / "fresh"
+    dry = runner.invoke(app, ["photos", "import", str(folder), "Source", "--stage-dir", str(fresh), "--dry-run"])
+    assert dry.exit_code == 0 and not fresh.exists()
+    with_prefer = runner.invoke(app, ["photos", "import", str(folder), "Source", "--stage-dir", str(fresh), "--prefer", "larger"])
+    assert with_prefer.exit_code != 0 and not fresh.exists()
