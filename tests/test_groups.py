@@ -178,7 +178,7 @@ def test_the_scripts_take_a_library_with_its_group():
     copy_photos = (pp.APPLESCRIPTS / "copy-photos.applescript").read_text()
     trash = (pp.APPLESCRIPTS / "trash-ids.applescript").read_text()
     for script in (copy_ids, copy_photos):
-        assert "return library (item 2 of parts) of library group (item 1 of parts)" in script and "my libraryNamed(sourceName)" in script
+        assert "return library (item 2 of nameParts) of library group (item 1 of nameParts)" in script and "my libraryNamed(sourceName)" in script
     assert 'return "library " & my asLiteral(item 2 of parts) & " of library group " & my asLiteral(item 1 of parts)' in trash
     assert "my libraryReference(libraryName)" in trash
 

@@ -21,8 +21,8 @@ on run argv
 		if contents of anId is not "" then set end of listedIds to contents of anId
 	end repeat
 
-	set wanted to {}
-	set report to ""
+	set wantedPhotos to {}
+	set missingLines to ""
 	with timeout of timeoutSeconds seconds
 		tell application "PowerPhotos"
 			set sourceLibrary to my libraryNamed(sourceName)
@@ -31,30 +31,30 @@ on run argv
 				try
 					set aPhoto to photo id ((contents of anId) & "/L0/001") of sourceLibrary
 					set resolvedId to id of aPhoto -- fails here, not later, for an id the library does not have
-					set end of wanted to aPhoto
+					set end of wantedPhotos to aPhoto
 				on error
-					set report to report & "missing" & tab & (contents of anId) & linefeed
+					set missingLines to missingLines & "missing" & tab & (contents of anId) & linefeed
 				end try
 			end repeat
-			if (count of wanted) > 0 then
+			if (count of wantedPhotos) > 0 then
 				if checkDuplicates then
-					duplicate wanted to destinationLibrary with skip duplicates
+					duplicate wantedPhotos to destinationLibrary with skip duplicates
 				else
-					duplicate wanted to destinationLibrary without skip duplicates
+					duplicate wantedPhotos to destinationLibrary without skip duplicates
 				end if
 			end if
 		end tell
 	end timeout
-	return report & "found " & (count of wanted)
+	return missingLines & "found " & (count of wantedPhotos)
 end run
 
 -- A library is named "Name", or "Group<TAB>Name" for the library Name in the library group Group.
 on libraryNamed(spec)
 	set AppleScript's text item delimiters to tab
-	set parts to text items of spec
+	set nameParts to text items of spec
 	set AppleScript's text item delimiters to ""
 	tell application "PowerPhotos"
-		if (count of parts) is 2 then return library (item 2 of parts) of library group (item 1 of parts)
+		if (count of nameParts) is 2 then return library (item 2 of nameParts) of library group (item 1 of nameParts)
 		return library spec
 	end tell
 end libraryNamed
