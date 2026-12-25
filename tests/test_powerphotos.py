@@ -312,6 +312,11 @@ def dims_of(flags, current: bool = False):
     return None, None
 
 
+def without_timeouts(calls):
+    """The import calls as made, minus the seconds Photos is given for an import (and the no-duplicate-check flag that goes with them)."""
+    return [call[:1] + (call[1:2] if call[1:2] == ["true"] else []) for call in calls]
+
+
 def add_photos(library: Path, photos) -> Path:
     """Gives a fake library the tables and original files diff reads.
 
