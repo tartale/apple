@@ -62,7 +62,7 @@ class Stage:
                 try:
                     os.link(file, self.last / name)
                 except OSError as error:
-                    raise OSError(error.errno, f"{error.strerror} ({file}); a hard link can only be made on the volume the file is on, and a volume that has them, so give a --stage-dir there") from error
+                    raise OSError(error.errno, f"{error.strerror} ({file}); a hard link can only be made inside the mount the file is on (a share is a mount of its own, even on the same NAS) and on one that supports them, so give a --stage-dir inside that mount") from error
                 self.linked.add(str(file))
                 self.record(self.last.name, name, str(file))
         return len(found)

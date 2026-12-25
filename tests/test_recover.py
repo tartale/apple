@@ -1949,5 +1949,5 @@ def test_stage_dir_says_so_when_a_hard_link_cannot_be_made(mac, monkeypatch, tmp
     monkeypatch.setattr(os, "link", refuse)
     result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--stage-dir", str(tmp_path / "stage")])
     text = " ".join(result.output.replace("│", " ").split())
-    assert result.exit_code == 1 and "Linking failed: [Errno 18] Invalid cross-device link" in text and "give a --stage-dir there" in text
+    assert result.exit_code == 1 and "Linking failed: [Errno 18] Invalid cross-device link" in text and "give a --stage-dir inside that mount" in text
     assert "Linked 0 of 2 missing files; 2 errors" in text

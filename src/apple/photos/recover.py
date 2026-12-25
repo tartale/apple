@@ -548,7 +548,7 @@ def import_found_command(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Import nothing; report what would be imported. Same as DRY_RUN=true.")] = False,
     stage_dir: Annotated[
         Optional[Path],
-        typer.Option("--stage-dir", help="Do not import: make a folder here for each batch (batch-0001, batch-0002, ...) with a hard link to each of its files, to import into Photos yourself, a batch at a time. It must be on the volume the files are on, and one that supports hard links. A folder that holds the batches of an earlier run is gone on from (files already linked are left out). Not with --prefer."),
+        typer.Option("--stage-dir", help="Do not import: make a folder here for each batch (batch-0001, batch-0002, ...) with a hard link to each of its files, to import into Photos yourself, a batch at a time. It must be inside the mount the files are on (a share is a mount of its own, even on the same NAS), and one that supports hard links. A folder that holds the batches of an earlier run is gone on from (files already linked are left out). Not with --prefer."),
     ] = None,
     name: NameOption = None,
     since: Annotated[Optional[datetime], typer.Option(help="Only photos from this date on (YYYY-MM-DD).", formats=DateFormat)] = None,
