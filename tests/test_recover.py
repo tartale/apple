@@ -1888,10 +1888,10 @@ def test_stage_dir_links_each_batch_into_a_folder_and_does_not_touch_photos(mac,
     stage = tmp_path / "stage"
     result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2", "--stage-dir", str(stage)])
     assert result.exit_code == 0 and "Linked 5 of 5 missing files; 0 errors, 0 skipped" in result.output
-    batches = {entry.name: sorted(link.name for link in entry.iterdir()) for entry in sorted(stage.iterdir())}
+    batches = {entry.name: sorted(link.name for link in entry.iterdir()) for entry in sorted(stage.glob("batch-*"))}
     assert batches == {"batch-0001": ["IMG_0000.heic", "IMG_0001.heic"], "batch-0002": ["IMG_0002.heic", "IMG_0003.heic"], "batch-0003": ["IMG_0004.heic"]}
     link = stage / "batch-0001" / "IMG_0000.heic"
-    assert link.is_symlink() and link.resolve() == (folder / "IMG_0000.heic").resolve()
+    assert not link.is_symlink() and os.stat(link).st_ino == os.stat(folder / "IMG_0000.heic").st_ino  # a hard link: Photos refuses an alias
     assert mac.calls("import-photos.applescript") == [] and settled == []  # no Photos, no waiting for it
     assert "Batch 2 of 3: 2 photos linked in" in result.output
 
@@ -1933,6 +1933,21 @@ def test_stage_dir_goes_on_from_the_batches_an_earlier_run_made(mac, tmp_path):
         make_file(folder / f"IMG_{number:04d}.heic", f"2014-05-05 10:00:{number:02d}")
     again = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2", "--stage-dir", str(stage)])
     assert again.exit_code == 0 and "4 photos already linked" in again.output and "Linked 3 of 7 missing files" in again.output
-    batches = {entry.name: sorted(link.name for link in entry.iterdir()) for entry in sorted(stage.iterdir())}
+    batches = {entry.name: sorted(link.name for link in entry.iterdir()) for entry in sorted(stage.glob("batch-*"))}
     assert batches["batch-0004"] == ["IMG_0004.heic", "IMG_0005.heic"] and batches["batch-0005"] == ["IMG_0006.heic"] and batches["batch-0003"] == []
     assert sorted(batches) == [f"batch-000{number}" for number in range(1, 6)]
+
+
+def test_stage_dir_says_so_when_a_hard_link_cannot_be_made(mac, monkeypatch, tmp_path):
+    import errno
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 2)
+
+    def refuse(source, target, *args, **kwargs):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(os, "link", refuse)
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--stage-dir", str(tmp_path / "stage")])
+    text = " ".join(result.output.replace("│", " ").split())
+    assert result.exit_code == 1 and "Linking failed: [Errno 18] Invalid cross-device link" in text and "give a --stage-dir there" in text
+    assert "Linked 0 of 2 missing files; 2 errors" in text
