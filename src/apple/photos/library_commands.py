@@ -521,7 +521,10 @@ def ids_for(match: matching.Mode, data: list, selected: list, refresh: bool = Fa
     stored = [d.ids for d in data]
     if match.content != "identical":
         return stored
-    hashed = content_hash.content_ids(data, selected, refresh, kind=matching.IMAGE if match.metadata == "ignore" else content_hash.KIND)
+    try:
+        hashed = content_hash.content_ids(data, selected, refresh, kind=matching.IMAGE if match.metadata == "ignore" else content_hash.KIND)
+    except content_hash.Unresponsive as error:
+        fail(str(error))
     return [merged_ids(stored[index], hashed[index]) for index in range(len(data))]
 
 
@@ -927,7 +930,7 @@ def folder_listing(folders: List[Path], library: Optional[Path], since: Optional
     return [
         {"name": row["name"], "date": row["date"], "hidden": False, "shared": False, "identifier": "", "source": "folder",
          "root": next((str(folder) for folder in folders if row["files"] and str(row["files"][0]).startswith(str(folder).rstrip("/") + "/")), str(folders[0])),
-         "library": "", "files": row["files"], "replaces": replaces.get((row["date"], row["name"], row["size"]))}
+         "library": "", "files": row["files"], "size": row["size"], "replaces": replaces.get((row["date"], row["name"], row["size"]))}
         for row in rows
     ]
 

@@ -14,14 +14,13 @@ from apple.photos import recover as recover_module
 from apple.photos import recover_cache as cache_module
 from apple.photos.prefer import Prefer
 from test_file_compare import CAMERA, JFIF, PLACE, TAKEN, exif, jpeg
-from test_powerphotos import add_photos, copying_updates_the_database, mac, make_library, no_waiting, scratch_root, trashing_updates_the_database  # noqa: F401
+from test_powerphotos import add_photos, copying_updates_the_database, mac, make_library, no_waiting, scratch_root, trashing_updates_the_database, without_timeouts  # noqa: F401
 
 runner = CliRunner()
 WHEN = "2014-08-03 17:01:46"
 PLAIN = jpeg(JFIF, exif(CAMERA, [TAKEN]))
 RICH = jpeg(JFIF, exif(CAMERA, [TAKEN], PLACE))  # the same picture, with the place it was taken
 MODE = ["--diff-mode", "filesize=within=10%"]
-
 
 @pytest.fixture(autouse=True)
 def private_cache(tmp_path, monkeypatch):
@@ -114,7 +113,7 @@ def test_ordinary_missing_files_are_imported_with_the_check_and_the_preferred_on
     os.utime(new, (unix("2015-01-01 00:00:00"), unix("2015-01-01 00:00:00")))
     opened(monkeypatch, mac.libraries["Source"])
     do_import(tmp_path, "--prefer", "recommended")
-    assert mac.calls("import-photos.applescript") == [[[str(new)]], [[str(preferred)], "true"]]
+    assert without_timeouts(mac.calls("import-photos.applescript")) == [[[str(new)]], [[str(preferred)], "true"]]
 
 
 def test_prefer_is_not_for_all(mac, tmp_path):
@@ -245,7 +244,7 @@ def test_a_listed_file_the_library_has_is_left_out_unless_it_is_preferred_and_th
     os.utime(new, (unix("2015-01-01 00:00:00"), unix("2015-01-01 00:00:00")))
     opened(monkeypatch, mac.libraries["Source"])
     result = runner.invoke(app, ["photos", "import", str(listing), "Source", "--prefer", "recommended", *MODE])
-    assert result.exit_code == 0 and mac.calls("import-photos.applescript") == [[[str(new)]]]  # the new one, with the duplicate check
+    assert result.exit_code == 0 and without_timeouts(mac.calls("import-photos.applescript")) == [[[str(new)]]]  # the new one, with the duplicate check
     assert mac.calls("trash-ids.applescript") == []
     assert "Imported 1 of 1 missing" in result.output
 
@@ -255,4 +254,4 @@ def test_a_list_without_a_preference_is_imported_as_it_says(mac, monkeypatch, tm
     path = folder_with(tmp_path, RICH)
     opened(monkeypatch, mac.libraries["Source"])
     runner.invoke(app, ["photos", "import", str(list_of(tmp_path, path)), "Source"])
-    assert mac.calls("import-photos.applescript") == [[[str(path)]]] and mac.calls("trash-ids.applescript") == []
+    assert without_timeouts(mac.calls("import-photos.applescript")) == [[[str(path)]]] and mac.calls("trash-ids.applescript") == []

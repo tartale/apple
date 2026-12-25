@@ -21,7 +21,7 @@ from apple.photos import recover_cache as cache_module
 from apple.photos import recover as recover_module
 from apple.photos import recover_sources as rs
 # fixtures and helpers shared with the other PowerPhotos tests
-from test_powerphotos import FAKES, add_photos, mac, make_library, scratch_root  # noqa: F401
+from test_powerphotos import FAKES, add_photos, mac, make_library, scratch_root, without_timeouts  # noqa: F401
 
 runner = CliRunner()
 WHEN = "2018-03-05 10:00:00"  # the capture time (UTC) of the first placeholder
@@ -660,7 +660,7 @@ def test_dry_run_never_imports(mac, tmp_path):
     for options, env in ((["--dry-run"], {}), ([], {"DRY_RUN": "true"})):
         result = runner.invoke(app, ["photos", "import", str(listing), "Source", *options], env=env)
         assert result.exit_code == 0 and "[dry run]" in result.output
-    assert mac.calls("import-photos.applescript") == []
+    assert without_timeouts(mac.calls("import-photos.applescript")) == []
 
 
 def test_import_goes_into_the_library_photos_has_open(mac, monkeypatch, tmp_path):
@@ -670,7 +670,7 @@ def test_import_goes_into_the_library_photos_has_open(mac, monkeypatch, tmp_path
     result = import_found(found_list(tmp_path, "--folders", str(folder)))
     assert result.exit_code == 0 and "Imported 2 of 2 missing files; 0 errors, 0 skipped" in result.output
     assert "[dry run]" not in result.output and "Importing 2 photos into Source" in result.output
-    assert mac.calls("import-photos.applescript") == [[[str(folder / "one.heic"), str(folder / "two.heic")]]]
+    assert without_timeouts(mac.calls("import-photos.applescript")) == [[[str(folder / "one.heic"), str(folder / "two.heic")]]]
 
 
 def test_import_refuses_unless_photos_has_the_default_library_open(mac, monkeypatch, tmp_path):
@@ -682,7 +682,7 @@ def test_import_refuses_unless_photos_has_the_default_library_open(mac, monkeypa
     opened(monkeypatch, mac.libraries["photos-2018"], "/Users/x/Library/Photos/Libraries/Syndication.photoslibrary")
     other = import_found(found_list(tmp_path, "--folders", str(folder)))
     assert other.exit_code == 1 and "Photos did not open" in other.output and "photos-2018.photoslibrary" in other.output
-    assert mac.calls("import-photos.applescript") == []
+    assert without_timeouts(mac.calls("import-photos.applescript")) == []
 
 
 def test_a_failed_import_is_an_error_and_exits_1(mac, monkeypatch, tmp_path):
@@ -710,7 +710,7 @@ def test_a_list_can_be_imported_from_the_paths_it_names(mac, monkeypatch, tmp_pa
     opened(monkeypatch, mac.libraries["Source"])
     result = import_found(listing, "--map", f"/nas={tmp_path}/mac")
     assert result.exit_code == 0 and "Imported 1 of 1 missing files" in result.output
-    assert mac.calls("import-photos.applescript") == [[[str(original)]]]
+    assert without_timeouts(mac.calls("import-photos.applescript")) == [[[str(original)]]]
 
 
 def test_the_photos_app_s_libraries_are_read_from_lsof_and_syndication_is_left_out(monkeypatch):
@@ -1093,7 +1093,7 @@ def test_importing_from_a_list_with_nothing_to_search_is_a_plain_import(mac, mon
     opened(monkeypatch, mac.libraries["Source"])
     imported = import_found(listing, "--map", f"/nas={tmp_path}/mac")
     assert imported.exit_code == 0 and "Imported 1 of 2 missing files; 0 errors, 1 skipped" in imported.output
-    assert "[list only]" not in imported.output and mac.calls("import-photos.applescript") == [[[str(original)]]]
+    assert "[list only]" not in imported.output and without_timeouts(mac.calls("import-photos.applescript")) == [[[str(original)]]]
     report = import_found(listing, "--map", f"/nas={tmp_path}/mac", "--dry-run")
     assert "[dry run]" in report.output and "[list only]" not in report.output  # something is known, and --dry-run keeps it from being imported
     nothing = write_list(tmp_path / "n.csv", [f"{WHEN},one.heic,false,true,none,,,"])
@@ -1223,7 +1223,7 @@ def test_import_can_go_into_a_library_that_is_not_the_default_when_photos_has_it
     opened(monkeypatch, mac.libraries["photos-2018"])
     result = import_found(listing, to="photos-2018")  # the default, Source, is not the one
     assert result.exit_code == 0 and "Importing 2 photos into photos-2018" in result.output and "Imported 2 of 2 missing files" in result.output
-    assert mac.calls("import-photos.applescript") == [[[str(folder / "one.heic"), str(folder / "two.heic")]]]
+    assert without_timeouts(mac.calls("import-photos.applescript")) == [[[str(folder / "one.heic"), str(folder / "two.heic")]]]
 
 
 def test_import_into_another_library_refuses_while_photos_has_a_different_one_open(mac, monkeypatch, tmp_path):
@@ -1233,7 +1233,7 @@ def test_import_into_another_library_refuses_while_photos_has_a_different_one_op
     result = import_found(listing, to="photos-2018")
     words = " ".join(result.output.replace("│", " ").split())
     assert result.exit_code == 1 and "Photos did not open" in words and "photos-2018.photoslibrary" in words and "hold Option while starting Photos" in words
-    assert mac.calls("import-photos.applescript") == []
+    assert without_timeouts(mac.calls("import-photos.applescript")) == []
 
 
 def test_import_into_a_library_given_by_path_is_not_looked_up(mac, monkeypatch, tmp_path):
@@ -1259,7 +1259,7 @@ def test_import_of_a_list_that_says_nothing_about_originals_is_told_to_run_find_
     result = import_found(listing, to="photos-2018")
     words = " ".join(result.output.replace("│", " ").split())
     assert result.exit_code == 2 and "lists photos but not where their originals are" in words and "apple photos find" in words and f"found.csv" in words
-    assert mac.calls("import-photos.applescript") == []
+    assert without_timeouts(mac.calls("import-photos.applescript")) == []
     missing = tmp_path / "missing.csv"
     missing.write_text("date,name,hidden,shared,identifier\n2020-01-01 18:42:17,one.heic,false,false,\n")  # as `apple photos missing` writes it
     assert import_found(missing).exit_code == 2
@@ -1284,7 +1284,7 @@ def test_what_a_library_lacks_of_a_folder_is_imported_from_the_diff_of_the_two(m
     opened(monkeypatch, mac.libraries["photos-2018"])
     result = import_found(listing, to="photos-2018")
     assert result.exit_code == 0 and "Imported 2 of 2 missing files" in result.output
-    assert mac.calls("import-photos.applescript") == [[[str(folder / "one.heic"), str(folder / "sub" / "two.heic")]]]
+    assert without_timeouts(mac.calls("import-photos.applescript")) == [[[str(folder / "one.heic"), str(folder / "sub" / "two.heic")]]]
 
 
 def folder_with_a_library_photo(mac, tmp_path):
@@ -1301,7 +1301,7 @@ def test_import_from_a_folder_with_only_missing_imports_the_files_the_library_la
     opened(monkeypatch, mac.libraries["Source"])
     result = runner.invoke(app, ["photos", "import", str(folder), "Source"])
     assert result.exit_code == 0 and "Imported 2 of 2 missing files" in result.output
-    assert mac.calls("import-photos.applescript") == [[[str(folder / "one.heic"), str(folder / "sub" / "two.heic")]]]
+    assert without_timeouts(mac.calls("import-photos.applescript")) == [[[str(folder / "one.heic"), str(folder / "sub" / "two.heic")]]]
 
 
 def test_import_from_a_folder_with_all_imports_every_file(mac, monkeypatch, tmp_path):
@@ -1314,7 +1314,7 @@ def test_import_from_a_folder_with_all_imports_every_file(mac, monkeypatch, tmp_
 def test_import_from_a_folder_with_dry_run_changes_nothing(mac, tmp_path):
     folder = folder_with_a_library_photo(mac, tmp_path)
     result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--dry-run"])
-    assert result.exit_code == 0 and "[dry run]" in result.output and mac.calls("import-photos.applescript") == []
+    assert result.exit_code == 0 and "[dry run]" in result.output and without_timeouts(mac.calls("import-photos.applescript")) == []
 
 
 def test_only_missing_judges_with_the_tolerances_and_strict_wants_exact(mac, tmp_path):
@@ -1419,7 +1419,7 @@ def test_import_from_a_folder_takes_one_of_the_files_that_are_the_same_photo_und
         assert "ASLN" not in result.stdout and "IMAG0044.JPG" in result.stdout
     opened(monkeypatch, mac.libraries["Source"])
     runner.invoke(app, ["photos", "import", str(folder), "Source", "--diff-mode", mode])
-    assert mac.calls("import-photos.applescript") == [[[str(folder / "IMAG0044.JPG"), str(folder / "IMAG0047.JPG")]]]
+    assert without_timeouts(mac.calls("import-photos.applescript")) == [[[str(folder / "IMAG0044.JPG"), str(folder / "IMAG0047.JPG")]]]
 
 
 def test_explain_says_why_a_file_is_not_matched_in_the_library(mac):
@@ -1544,7 +1544,7 @@ def test_import_takes_a_pattern_for_folders_and_reads_the_folders_it_matches_tog
     opened(monkeypatch, mac.libraries["Source"])
     result = runner.invoke(app, ["photos", "import", str(root / "201[45]"), "Source"])  # a pattern the shell did not expand
     assert result.exit_code == 0 and "Imported 2 of 2 missing files" in result.output
-    assert mac.calls("import-photos.applescript") == [[[str(root / "2014" / "06" / "one.heic"), str(root / "2015" / "06" / "two.heic")]]]
+    assert without_timeouts(mac.calls("import-photos.applescript")) == [[[str(root / "2014" / "06" / "one.heic")]], [[str(root / "2015" / "06" / "two.heic")]]]  # a folder at a time
     deeper = runner.invoke(app, ["photos", "import", str(root / "**" / "06"), "Source", "--dry-run"])
     assert "Imported 0 of 3 missing files" in deeper.output  # ** reaches every month folder
 
@@ -1555,7 +1555,7 @@ def test_import_takes_several_folders_as_a_shell_expands_a_pattern(mac, monkeypa
     opened(monkeypatch, mac.libraries["Source"])
     result = runner.invoke(app, ["photos", "import", str(root / "2014"), str(root / "2016"), "Source"])
     assert result.exit_code == 0 and "Imported 2 of 2 missing files" in result.output
-    assert mac.calls("import-photos.applescript") == [[[str(root / "2014" / "06" / "one.heic"), str(root / "2016" / "06" / "three.heic")]]]
+    assert without_timeouts(mac.calls("import-photos.applescript")) == [[[str(root / "2014" / "06" / "one.heic")]], [[str(root / "2016" / "06" / "three.heic")]]]
     from apple.photos import folder_photos
     read = []
     real = folder_photos.folder_photos
@@ -1606,3 +1606,381 @@ def test_a_pattern_that_matches_a_folder_and_the_folders_below_it_reads_the_tree
     assert "Imported 0 of 2 missing files" in result.output and read == [tmp_path / "tree"]  # the files five levels down too, and the tree once
     both = runner.invoke(app, ["photos", "import", str(tmp_path / "tree" / "a" / "**"), str(tmp_path / "tree"), "Source", "--dry-run"])
     assert "Imported 0 of 2 missing files" in both.output and read[1:] == [tmp_path / "tree"]
+
+
+def many_files(tmp_path, count):
+    folder = tmp_path / "batch-backup"
+    for number in range(count):
+        make_file(folder / f"IMG_{number:04d}.heic", f"2014-05-05 10:{number // 60:02d}:{number % 60:02d}")
+    return folder
+
+
+@pytest.fixture
+def settled(monkeypatch):
+    """Photos settles at once, and the waits for it are counted."""
+    waits = []
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library, *args: waits.append(library) or True)
+    return waits
+
+
+def test_a_folder_is_imported_in_batches_with_a_wait_for_the_library_to_settle_between_them(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 5)
+    opened(monkeypatch, mac.libraries["Source"])
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2"])
+    assert result.exit_code == 0 and "Imported 5 of 5 missing files; 0 errors, 0 skipped" in result.output
+    calls = [[Path(path).name for path in call[0]] for call in mac.calls("import-photos.applescript")]
+    assert calls == [["IMG_0000.heic", "IMG_0001.heic"], ["IMG_0002.heic", "IMG_0003.heic"], ["IMG_0004.heic"]]
+    assert len(settled) == 2  # after the first and the second, not after the last
+    assert "in 3 batches of at most 2" in result.output and "Batch 2 of 3: Photos imported 2 of 2 (4 of 5 photos so far)" in result.output
+
+
+def test_batching_is_the_default_at_five_hundred_and_zero_is_one_go(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    helped = runner.invoke(app, ["photos", "import", "--help"])
+    assert recover_module.BATCH_SIZE == "500" and "[default: 500]" in " ".join(helped.output.replace("│", " ").split())
+    folder = many_files(tmp_path, 4)
+    opened(monkeypatch, mac.libraries["Source"])
+    once = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "0"])
+    assert [len(call[0]) for call in mac.calls("import-photos.applescript")] == [4] and "batches" not in once.output and settled == []
+    del settled[:]
+    default = runner.invoke(app, ["photos", "import", str(folder), "Source", "--all"])  # four files are well under 500: one batch, no wait
+    assert [len(call[0]) for call in mac.calls("import-photos.applescript")][1:] == [4] and settled == []
+
+
+def test_a_dry_run_says_how_many_batches_there_would_be(mac, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 5)
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--dry-run", "--batch-size", "2"])
+    assert "Would import 5 photos in 3 batches of at most 2 photos, waiting for the library to settle after each [dry run]" in result.output
+    assert "batches" not in runner.invoke(app, ["photos", "import", str(folder), "Source", "--dry-run"]).output
+
+
+def test_a_batch_photos_fails_stops_the_run_and_says_the_earlier_ones_are_in(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 5)
+    opened(monkeypatch, mac.libraries["Source"])
+    real = recover_module.import_files
+    calls = []
+
+    def import_files(found, force=False, timeout=None):
+        calls.append(len(found))
+        if len(calls) == 2:
+            raise pp.PowerPhotosError("Photos stopped")
+        return real(found, force, timeout)
+
+    monkeypatch.setattr(recover_module, "import_files", import_files)
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2"])
+    assert calls == [2, 2] and result.exit_code == 1
+    assert "Photos failed to import: Photos stopped Stopped with 3 photos not imported; the batches before it are in the library" in " ".join(result.output.split())
+    assert "Imported 2 of 5 missing files; 3 errors, 0 skipped" in result.output
+
+
+def test_a_batch_that_never_settles_is_said_and_the_next_one_goes_anyway(mac, monkeypatch, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 3)
+    opened(monkeypatch, mac.libraries["Source"])
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library, *args: False)
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2"])
+    assert result.exit_code == 0 and "The library was still changing after 5 minutes; going on with the next batch." in result.output
+    assert [len(call[0]) for call in mac.calls("import-photos.applescript")] == [2, 1]
+
+
+def test_the_library_is_settled_when_its_database_has_stayed_as_it_was(monkeypatch, tmp_path):
+    changes = iter([("a",), ("b",), ("c",), ("c",), ("c",), ("c",)])
+    monkeypatch.setattr(recover_module, "database_signature", lambda library: next(changes))
+    clock = {"now": 0.0}
+    monkeypatch.setattr(recover_module.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(recover_module.time, "sleep", lambda seconds: clock.update(now=clock["now"] + seconds))
+    monkeypatch.setattr(recover_module, "SETTLE_QUIET_SECONDS", 4.0)
+    monkeypatch.setattr(recover_module, "SETTLE_POLL_SECONDS", 2.0)
+    assert recover_module.wait_until_settled(tmp_path) is True and clock["now"] == 8.0  # quiet from the third look (at 4) for four seconds
+    always = iter(range(1000))
+    monkeypatch.setattr(recover_module, "database_signature", lambda library: (next(always),))
+    assert recover_module.wait_until_settled(tmp_path, 1 / 3) is False  # twenty seconds
+
+
+def test_batches_of_splits_in_order_and_no_limit_is_one_batch():
+    from apple.photos.recover_sources import Found
+    items = [Found("folder", [f"/{n}"], size) for n, size in enumerate((5, 5, 5, 5, 5))]
+    sizes = lambda runs: [[found.files[0][1:] for found in run] for run in runs]  # noqa: E731
+    assert sizes(recover_module.batches_of(items, recover_module.BatchLimit(photos=2))) == [["0", "1"], ["2", "3"], ["4"]]
+    assert len(recover_module.batches_of(items, recover_module.BatchLimit())) == 1 and recover_module.batches_of([], recover_module.BatchLimit(photos=2)) == []
+    assert sizes(recover_module.batches_of(items, recover_module.BatchLimit(bytes=12))) == [["0", "1"], ["2", "3"], ["4"]]  # two fit in 12 bytes, three do not
+    mixed = [Found("folder", [f"/{n}"], size) for n, size in enumerate((3, 30, 3, 3))]
+    assert sizes(recover_module.batches_of(mixed, recover_module.BatchLimit(bytes=10))) == [["0"], ["1"], ["2", "3"]]  # a photo over the size is a batch of its own
+    both = recover_module.BatchLimit(photos=1, bytes=100)
+    assert len(recover_module.batches_of(items, both)) == 5
+
+
+def importing_updates_the_library(monkeypatch, mac, fail_on=None):
+    """The fake Photos imports nothing, so put the files it is given into the library's database, as Photos would; the calls are kept."""
+    calls = []
+
+    def import_files(found, force=False, timeout=None):
+        calls.append([item.files[0] for item in found])
+        if fail_on is not None and len(calls) == fail_on:
+            raise pp.PowerPhotosError("Photos stopped")
+        held = pp.library_photos(mac.libraries["Source"])
+        have = [(key[0], int(key[1]), key[2]) for key in held.visible.elements()]
+        for item in found:
+            status = os.stat(item.files[0])
+            when = datetime.fromtimestamp(int(status.st_mtime), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            have.append((when, status.st_size, Path(item.files[0]).name))
+        add_photos(mac.libraries["Source"], have)
+        return len(found)
+
+    monkeypatch.setattr(recover_module, "import_files", import_files)
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library, *args: True)
+    return calls
+
+
+def test_a_photo_two_folders_share_is_imported_from_the_first_and_found_in_the_library_for_the_second(mac, monkeypatch, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    one, two = tmp_path / "one", tmp_path / "two"
+    make_file(one / "shared.heic", "2014-05-05 10:00:00")
+    make_file(two / "shared.heic", "2014-05-05 10:00:00")
+    make_file(two / "own.heic", "2014-05-06 10:00:00")
+    calls = importing_updates_the_library(monkeypatch, mac)
+    waits = []
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library, *args: waits.append(library) or True)
+    opened(monkeypatch, mac.libraries["Source"])
+    result = runner.invoke(app, ["photos", "import", str(one), str(two), "Source"])
+    assert result.exit_code == 0, result.output
+    assert calls == [[str(one / "shared.heic")], [str(two / "own.heic")]] and len(waits) == 1  # the library settled before the second folder was judged against it
+    assert "Folder 1 of 2" in result.output and "Folder 2 of 2" in result.output and "Imported 2 of 2 missing files; 0 errors, 0 skipped" in result.output
+
+
+def test_photos_is_opened_once_for_all_the_folders_and_put_away_once(mac, monkeypatch, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    one, two = tmp_path / "one", tmp_path / "two"
+    make_file(one / "a.heic", "2014-05-05 10:00:00")
+    make_file(two / "b.heic", "2014-05-06 10:00:00")
+    importing_updates_the_library(monkeypatch, mac)
+    asked, quit_calls = [], []
+    monkeypatch.setattr(pp, "open_in_photos", lambda library: (asked.append(library), opened(monkeypatch, library)))
+    monkeypatch.setattr(pp, "quit_photos", lambda: quit_calls.append(1))
+    result = runner.invoke(app, ["photos", "import", str(one), str(two), "Source"])
+    assert result.exit_code == 0 and len(asked) == 1 and len(quit_calls) == 1
+
+
+def test_a_folder_that_fails_stops_the_run_and_names_the_folders_not_reached(mac, monkeypatch, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    one, two = tmp_path / "one", tmp_path / "two"
+    make_file(one / "a.heic", "2014-05-05 10:00:00")
+    make_file(two / "b.heic", "2014-05-06 10:00:00")
+    calls = importing_updates_the_library(monkeypatch, mac, fail_on=1)
+    opened(monkeypatch, mac.libraries["Source"])
+    result = runner.invoke(app, ["photos", "import", str(one), str(two), "Source"])
+    assert result.exit_code == 1 and len(calls) == 1 and f"Stopped after folder 1 of 2, which had errors; not reached: {two}" in result.output
+
+
+def test_a_file_that_is_gone_when_its_batch_is_reached_is_an_error_for_that_file_only(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 3)
+    opened(monkeypatch, mac.libraries["Source"])
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library, *args: (folder / "IMG_0001.heic").unlink(missing_ok=True) or True)  # between the first batch and the second
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "1"])
+    assert result.exit_code == 1 and "1 file not there to import when batch 2 was reached:" in result.output and "IMG_0001.heic" in result.output
+    assert [[Path(path).name for path in call[0]] for call in mac.calls("import-photos.applescript")] == [["IMG_0000.heic"], ["IMG_0002.heic"]]
+    assert "Imported 2 of 3 missing files; 1 error, 0 skipped" in result.output
+
+
+def test_csv_for_several_folders_is_one_table(mac, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    one, two = tmp_path / "one", tmp_path / "two"
+    make_file(one / "a.heic", "2014-05-05 10:00:00")
+    make_file(two / "b.heic", "2014-05-06 10:00:00")
+    result = runner.invoke(app, ["photos", "import", str(one), str(two), "Source", "--dry-run", "--format", "csv"])
+    lines = result.stdout.splitlines()
+    assert lines[0].startswith("date,size,name") and len(lines) == 3 and sum(1 for line in lines if line.startswith("date,")) == 1
+
+
+def pattern_tree(tmp_path):
+    for folder in ("a/b/c", "a/bb", "ab/c", "x/y/c", ".hidden/c", "a/.dot/c"):
+        (tmp_path / "tree" / folder).mkdir(parents=True)
+    (tmp_path / "tree" / "a" / "file.txt").write_text("x")
+    (tmp_path / "tree" / "c").write_text("a file named like a folder")
+    return tmp_path / "tree"
+
+
+def test_a_pattern_for_folders_matches_as_a_shell_pattern_does_and_only_folders(tmp_path):
+    import glob as globbing
+    root = pattern_tree(tmp_path)
+    for pattern in ("*", "a*", "a*/b*", "*/c", "a/b/c", "[ax]*/*", "?", "*/*/c", "**/c", "**/b*", "a/**/c", ".*/c", "a/*"):
+        wanted = sorted(Path(found) for found in globbing.glob(str(root / pattern), recursive=True) if Path(found).is_dir())
+        assert sorted(set(recover_module.folders_matching(str(root / pattern)))) == wanted, pattern
+
+
+def test_a_trailing_double_star_is_the_folder_itself_and_no_file_is_looked_at(tmp_path, monkeypatch):
+    import glob as globbing
+    root = pattern_tree(tmp_path)
+    monkeypatch.setattr(globbing, "glob", lambda *args, **kwargs: pytest.fail("the tree was globbed"))
+    looked = []
+    real = os.scandir
+    monkeypatch.setattr(os, "scandir", lambda folder: looked.append(Path(folder)) or real(folder))
+    assert recover_module.folders_matching(str(root / "**")) == [root] and recover_module.folders_matching(str(root / "a" / "**" / "**")) == [root / "a"]
+    assert looked == []  # nothing was listed: no walk at all
+    assert recover_module.folders_matching(str(root / "*" / "**")) == [root / "a", root / "ab", root / "x"]
+
+
+def test_a_pattern_says_it_is_being_expanded_and_what_it_matched(mac, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    root = year_folders(tmp_path)
+    result = runner.invoke(app, ["photos", "import", str(root / "201*"), "Source", "--dry-run"])
+    assert f"Expanding {root}/201* ..." in result.output and f"{root}/201* matches 3 folders" in result.output
+    plain = runner.invoke(app, ["photos", "import", str(root / "2014"), "Source", "--dry-run"])
+    assert "Expanding" not in plain.output
+
+
+def test_the_wait_for_the_library_says_it_is_waiting_and_how_long_it_has_been(tmp_path, monkeypatch):
+    always = iter(range(10000))
+    monkeypatch.setattr(recover_module, "database_signature", lambda library: (next(always),))
+    clock = {"now": 0.0}
+    monkeypatch.setattr(recover_module.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(recover_module.time, "sleep", lambda seconds: clock.update(now=clock["now"] + seconds))
+    said = []
+    assert recover_module.wait_until_settled(tmp_path, 3, said.append) is False
+    assert said[0].startswith("Waiting for the library to settle (up to 3 minutes") and said[1:] == [
+        "  the library is still changing (1 of 3 minutes)", "  the library is still changing (2 of 3 minutes)", "  the library is still changing (3 of 3 minutes)"]
+
+
+def test_no_wait_at_all_when_the_timeout_is_zero_and_the_option_reaches_the_wait(mac, monkeypatch, tmp_path):
+    assert recover_module.wait_until_settled(tmp_path, 0) is True
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 3)
+    opened(monkeypatch, mac.libraries["Source"])
+    asked = []
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda library, minutes, say: asked.append(minutes) or True)
+    runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "1", "--settle-timeout", "0.5"])
+    assert asked == [0.5, 0.5]
+    del asked[:]
+    runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "1", "--all"])
+    assert asked == [5.0, 5.0]  # the default
+
+
+def test_the_batch_size_is_a_number_of_photos_or_a_size(mac):
+    assert recover_module.parse_batch_size("500") == recover_module.BatchLimit(photos=500)
+    assert recover_module.parse_batch_size(" 20GB ") == recover_module.BatchLimit(bytes=20 * 10**9)
+    assert recover_module.parse_batch_size("1.5 tb") == recover_module.BatchLimit(bytes=15 * 10**11) and recover_module.parse_batch_size("0") == recover_module.BatchLimit()
+    assert str(recover_module.BatchLimit(photos=500)) == "500 photos" and str(recover_module.BatchLimit(bytes=20 * 10**9)) == "20.0 GB"
+    for bad in ("many", "-5", "20 gigs"):
+        result = runner.invoke(app, ["photos", "import", "x", "Source", "--batch-size", bad])
+        assert result.exit_code == 2 and "is not a number of photos, such as 500, or a size, such as 20GB" in " ".join(result.output.replace("│", " ").split()), bad
+
+
+def test_a_folder_is_imported_in_batches_of_a_size(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = tmp_path / "sized"
+    for number, size in enumerate((100, 100, 100, 100, 100)):
+        make_file(folder / f"IMG_{number:04d}.heic", f"2014-05-05 10:00:{number:02d}", size)
+    opened(monkeypatch, mac.libraries["Source"])
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "250B"])
+    assert result.exit_code == 0, result.output
+    assert [len(call[0]) for call in mac.calls("import-photos.applescript")] == [2, 2, 1] and "in 3 batches of at most 250 B" in result.output
+    dry = runner.invoke(app, ["photos", "import", str(folder), "Source", "--dry-run", "--batch-size", "300B"])
+    assert "Would import 5 photos in 2 batches of at most 300 B" in dry.output
+
+
+def test_stage_dir_links_each_batch_into_a_folder_and_does_not_touch_photos(mac, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 5)
+    stage = tmp_path / "stage"
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2", "--stage-dir", str(stage)])
+    assert result.exit_code == 0 and "Linked 5 of 5 missing files; 0 errors, 0 skipped" in result.output
+    batches = {entry.name: sorted(link.name for link in entry.iterdir()) for entry in sorted(stage.glob("batch-*"))}
+    assert batches == {"batch-0001": ["IMG_0000.heic", "IMG_0001.heic"], "batch-0002": ["IMG_0002.heic", "IMG_0003.heic"], "batch-0003": ["IMG_0004.heic"]}
+    link = stage / "batch-0001" / "IMG_0000.heic"
+    assert not link.is_symlink() and os.stat(link).st_ino == os.stat(folder / "IMG_0000.heic").st_ino  # a hard link: Photos refuses an alias
+    assert without_timeouts(mac.calls("import-photos.applescript")) == [] and settled == []  # no Photos, no waiting for it
+    assert "Batch 2 of 3: 2 photos linked in" in result.output
+
+
+def test_stage_dir_gives_two_files_of_one_name_in_a_batch_different_names_and_keeps_a_live_photo_pair_together(mac, tmp_path):
+    from apple.photos.recover_sources import Found
+    from apple.photos.stage import Stage
+    for name in ("a/IMG_1.heic", "a/IMG_1.mov", "b/IMG_1.heic", "b/IMG_1.mov", "c/img_1.HEIC"):
+        make_file(tmp_path / name, "2014-05-05 10:00:00")
+    stage = Stage(tmp_path / "stage")
+    found = [Found("folder", [str(tmp_path / "a/IMG_1.heic"), str(tmp_path / "a/IMG_1.mov")], 1), Found("folder", [str(tmp_path / "b/IMG_1.heic"), str(tmp_path / "b/IMG_1.mov")], 1), Found("folder", [str(tmp_path / "c/img_1.HEIC")], 1)]
+    assert stage.batch(found) == 3
+    assert sorted(entry.name for entry in stage.last.iterdir()) == ["IMG_1-2.heic", "IMG_1-2.mov", "IMG_1.heic", "IMG_1.mov", "img_1-3.HEIC"]
+
+
+def test_stage_dir_must_be_empty_and_is_not_made_by_a_dry_run(mac, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 2)
+    used = tmp_path / "used"
+    used.mkdir()
+    (used / "notes.txt").write_text("not a batch")
+    refused = runner.invoke(app, ["photos", "import", str(folder), "Source", "--stage-dir", str(used)])
+    assert refused.exit_code != 0 and "which is not a batch" in " ".join(refused.output.replace("│", " ").split())
+    fresh = tmp_path / "fresh"
+    dry = runner.invoke(app, ["photos", "import", str(folder), "Source", "--stage-dir", str(fresh), "--dry-run"])
+    assert dry.exit_code == 0 and not fresh.exists()
+    with_prefer = runner.invoke(app, ["photos", "import", str(folder), "Source", "--stage-dir", str(fresh), "--prefer", "larger"])
+    assert with_prefer.exit_code != 0 and not fresh.exists()
+
+
+def test_stage_dir_goes_on_from_the_batches_an_earlier_run_made(mac, tmp_path):
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 5)
+    stage = tmp_path / "stage"
+    first = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2", "--stage-dir", str(stage)])
+    assert first.exit_code == 0
+    (stage / "batch-0003" / "IMG_0004.heic").unlink()  # the run was cut off in the middle of its last batch
+    for number in (5, 6):
+        make_file(folder / f"IMG_{number:04d}.heic", f"2014-05-05 10:00:{number:02d}")
+    again = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "2", "--stage-dir", str(stage)])
+    assert again.exit_code == 0 and "4 photos already linked" in again.output and "Linked 3 of 7 missing files" in again.output
+    batches = {entry.name: sorted(link.name for link in entry.iterdir()) for entry in sorted(stage.glob("batch-*"))}
+    assert batches["batch-0004"] == ["IMG_0004.heic", "IMG_0005.heic"] and batches["batch-0005"] == ["IMG_0006.heic"] and batches["batch-0003"] == []
+    assert sorted(batches) == [f"batch-000{number}" for number in range(1, 6)]
+
+
+def test_stage_dir_says_so_when_a_hard_link_cannot_be_made(mac, monkeypatch, tmp_path):
+    import errno
+    add_photos(mac.libraries["Source"], [])
+    folder = many_files(tmp_path, 2)
+
+    def refuse(source, target, *args, **kwargs):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(os, "link", refuse)
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--stage-dir", str(tmp_path / "stage")])
+    text = " ".join(result.output.replace("│", " ").split())
+    assert result.exit_code == 1 and "Linking failed: [Errno 18] Invalid cross-device link" in text and "give a --stage-dir inside that mount" in text
+    assert "Linked 0 of 2 missing files; 2 errors" in text
+
+
+def test_a_batch_photos_does_not_finish_is_retried_in_halves_and_the_photo_it_cannot_import_is_skipped(monkeypatch):
+    from apple.photos.recover_sources import Found
+    found = [Found("folder", [f"/x/IMG_{number}.heic"], 1) for number in range(5)]
+    tried, reopened = [], []
+
+    def import_files(batch, force=False, timeout=None):
+        tried.append([item.files[0][-6] for item in batch])
+        if any(item.files[0].endswith("IMG_3.heic") for item in batch):
+            raise pp.PowerPhotosError("AppleEvent timed out. (-1712)", -1712)
+        return len(batch)
+
+    class Session:
+        def reopen_after_hang(self):
+            reopened.append(True)
+
+    monkeypatch.setattr(recover_module, "import_files", import_files)
+    skipped = []
+    assert recover_module.import_unstuck(found, Session(), skipped) == 4
+    assert [item.files[0] for item in skipped] == ["/x/IMG_3.heic"]
+    assert len(reopened) == 4 and tried[0] == ["0", "1", "2", "3", "4"]  # the whole batch, then the halves that held it
+
+
+def test_an_import_error_that_is_not_a_timeout_is_not_retried(monkeypatch):
+    from apple.photos.recover_sources import Found
+
+    def import_files(batch, force=False, timeout=None):
+        raise pp.PowerPhotosError("Photos got an error", -1728)
+
+    monkeypatch.setattr(recover_module, "import_files", import_files)
+    with pytest.raises(pp.PowerPhotosError):
+        recover_module.import_unstuck([Found("folder", ["/x/a.heic"], 1), Found("folder", ["/x/b.heic"], 1)], object(), [])

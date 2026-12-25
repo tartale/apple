@@ -9,6 +9,7 @@ A photo is its file: a library's original (below `originals/`) or a folder's fil
 and size, so a file is read again only when it changed; `refresh` reads them all again.
 """
 import hashlib
+import threading
 import time
 from bisect import bisect_left
 from collections import Counter
@@ -24,6 +25,35 @@ from apple.photos.recover_cache import Cache, fingerprint
 KIND = "sha256"
 BLOCK = 1 << 20
 IMAGE_SIZES = 0.10  # how far apart in size two files of one image are looked for
+STAT_SECONDS = 30  # how long a file is given to answer a stat; a share that has stopped answering never does
+READ_SECONDS = 60  # what a file is given to be read, besides a second for each megabyte
+GIVE_UP_AFTER = 3  # files in a row that did not answer, after which the share is taken to have stopped answering
+
+
+class Unresponsive(Exception):
+    """The files being read are on a share that has stopped answering."""
+
+
+def within(seconds: float, function: Callable, *args):
+    """function(*args), or raises TimeoutError when it has not returned in seconds. A call that is stuck (on a network share that
+    has stopped answering) cannot be stopped: it is left on a thread that does not hold the program up when it ends."""
+    outcome: list = []
+
+    def run() -> None:
+        try:
+            outcome.append((True, function(*args)))
+        except BaseException as error:  # handed to the caller, as if function had been called there
+            outcome.append((False, error))
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if not outcome:
+        raise TimeoutError
+    ok, value = outcome[0]
+    if not ok:
+        raise value
+    return value
 
 
 def file_digest(path: Path) -> Optional[str]:
@@ -70,25 +100,43 @@ def content_ids(sides: List[pp.Photos], selected: List[Dict], refresh: bool = Fa
     kept: Dict[str, list] = dict(stored)
     progress, started, done = Progress(), time.monotonic(), 0
     ids: List[Ids] = [{} for _ in sides]
-    for index, items in enumerate(wanted):
-        for photo, relative in items:
-            path = Path(sides[index].library) / relative
-            done += 1
-            progress.update(f"Reading files to compare their bytes: {done:,}/{total:,}")
-            try:
-                info = path.stat()
-            except OSError:
-                continue
-            if str(info.st_size) != photo[1]:  # not the original the database describes (a placeholder, or a file that was changed)
-                continue
-            stamp = [int(info.st_mtime), info.st_size]
-            cached = known.get(str(path))
-            digest = cached[2] if cached and cached[:2] == stamp else (file_compare.image_digest(path) if kind == IMAGE else file_digest(path))
-            if digest is None:
-                continue
-            kept[str(path)] = stamp + [digest]
-            ids[index].setdefault(photo, {}).setdefault(kind, set()).add(digest)
-    if kept != stored:
-        cache.put(key, kept)
+    silent: List[Path] = []  # files that did not answer
+    in_a_row = 0
+    try:
+        for index, items in enumerate(wanted):
+            for photo, relative in items:
+                path = Path(sides[index].library) / relative
+                done += 1
+                progress.update(f"Reading files to compare their bytes: {done:,}/{total:,}", always=True, detail=str(relative))
+                try:
+                    info = within(STAT_SECONDS, path.stat)
+                    stamp = [int(info.st_mtime), info.st_size]
+                    cached = known.get(str(path))
+                    if str(info.st_size) != photo[1]:  # not the original the database describes (a placeholder, or a file that was changed)
+                        digest = None
+                    elif cached and cached[:2] == stamp:
+                        digest = cached[2]
+                    else:
+                        digest = within(READ_SECONDS + info.st_size / 1_000_000, file_compare.image_digest if kind == IMAGE else file_digest, path)
+                    in_a_row = 0
+                except OSError:
+                    in_a_row = 0
+                    continue
+                except TimeoutError:
+                    silent.append(path)
+                    in_a_row += 1
+                    progress.line(f"No answer for {path}; skipped it")
+                    if in_a_row >= GIVE_UP_AFTER:
+                        raise Unresponsive(f"{in_a_row} files in a row did not answer, the last {path}: the share they are on has stopped answering. Read {done - in_a_row:,} of {total:,}, which are kept, so running this again goes on from there.")
+                    continue
+                if digest is None:
+                    continue
+                kept[str(path)] = stamp + [digest]
+                ids[index].setdefault(photo, {}).setdefault(kind, set()).add(digest)
+    finally:
+        if kept != stored:
+            cache.put(key, kept)
     (say or progress.line)(f"Read the bytes of {total:,} files to compare ({duration(time.monotonic() - started)})")
+    if silent:
+        (say or progress.line)(f"{len(silent):,} files did not answer in time and were not compared by their bytes:\n" + "\n".join(f"  {path}" for path in silent))
     return ids
