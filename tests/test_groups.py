@@ -167,6 +167,8 @@ def test_split_into_a_group_files_each_year_into_the_group_s_library_of_that_nam
     result = runner.invoke(app, ["photos", "split", "Source", "Two", "--media", "photos", "--years", "2018"])
     assert result.exit_code == 0, result.output
     assert [call[1] for call in mac.calls("copy-ids.applescript")] == ["Two\tphotos-2018"] and "Two/photos-2018" in result.output
+    slashed = runner.invoke(app, ["photos", "split", "Source", "Two/", "--media", "photos", "--years", "2018"])
+    assert slashed.exit_code == 0 and "Two/photos-2018: up to date" in slashed.output  # a `/` at the end is still the group
     spelled = runner.invoke(app, ["photos", "split", "Source", "One/{media}-{year}", "--media", "photos", "--years", "2018"])
     assert spelled.exit_code == 0 and [call[1] for call in mac.calls("copy-ids.applescript")][-1] == "One\tphotos-2018"
 
