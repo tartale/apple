@@ -33,7 +33,7 @@ The parts:
     filename=normalized | exact | ignore   the name without its extension: case ignored (normalized), as written, or any name
     extension=normalized | exact | ignore  the extension: case ignored and `.jpeg` is `.jpg` (normalized), as written, or any extension
     date-range=within=2h | exact | ignore  how two dates compare (a number and s, m, h or d)
-    date-source=exif | modified            where a file in a folder gets its date: the capture time in its own metadata (EXIF), as Photos
+    date-source=exif | modified            where a file in a folder gets its date: the capture time in its own metadata, as Photos
                                            dates it on import, with the modification time only where it has none; or the modification time
     filesize=within=1% | within=512bytes | exact | ignore
     identity=auto | ignore                 whether iCloud ids decide: a library's `stable` id (the fingerprint of the original) and `cloud` id,

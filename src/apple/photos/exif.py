@@ -1,20 +1,29 @@
-"""The time a photo says it was taken, read from the file's own metadata (EXIF), which is the time Photos files it under.
+"""The time a photo or video says it was taken, read from the file's own metadata, which is the time Photos files it under.
 
 A file's modification time is only what a copy or a backup kept, and for a photo whose camera clock was wrong, or whose date was
 corrected later, it is not the time Photos gives the photo on import. EXIF holds the capture time as the camera's wall clock, with
 no time zone (newer files also have an offset); Photos reads it in the time zone the Mac is in, so that is how it is read here.
 
 Read: JPEG, HEIC and other files that carry an Exif block, and TIFF-based files (DNG and most raw formats) whose own header is
-the TIFF header. A file with no readable capture time (a video, a PNG, a screenshot) has none, and its modification time stands in.
+the TIFF header; and QuickTime and MP4 videos (MOV, MP4, M4V, 3GP), whose `moov` box has the date an iPhone writes, with its offset
+(`com.apple.quicktime.creationdate`), or else the movie header's creation time, in UTC. A file with no readable capture time (a PNG, a
+GIF, an AVI) has none, and its modification time stands in.
 """
+import io
+import os
+import re
 import struct
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import BinaryIO, Dict, Iterator, Optional, Tuple
+
+from apple.photos import powerphotos as pp
 
 READ_BYTES = 1 << 20  # the Exif block is at the start of the file, or just after its header in HEIC
 EXIF_IFD, DATE_TIME, DATE_TIME_ORIGINAL, DATE_TIME_DIGITIZED = 0x8769, 0x0132, 0x9003, 0x9004
 OFFSET_ORIGINAL, OFFSET_DIGITIZED = 0x9011, 0x9012
+QUICKTIME_EPOCH = datetime(1904, 1, 1, tzinfo=timezone.utc)  # what a movie header counts its seconds from
+CREATION_DATE = b"com.apple.quicktime.creationdate"
 SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}
 
 
@@ -54,9 +63,78 @@ def text_of(data: bytes, entry: Optional[Tuple[int, int, int]]) -> str:
     return data[entry[2]:entry[2] + entry[1]].split(b"\x00")[0].decode("ascii", "replace").strip()
 
 
+def boxes(handle: BinaryIO, start: int, end: int) -> Iterator[Tuple[bytes, int, int]]:
+    """(type, where its content starts, where it ends) of each box from start to end; only the headers are read, so the video itself,
+    which mostly comes before the metadata, is stepped over."""
+    while start + 8 <= end:
+        handle.seek(start)
+        size, kind = struct.unpack(">I4s", handle.read(8))
+        header = 8
+        if size == 1:
+            (size,) = struct.unpack(">Q", handle.read(8))
+            header = 16
+        elif size == 0:  # to the end of the file
+            size = end - start
+        if size < header:
+            return
+        yield kind, start + header, min(start + size, end)
+        start += size
+
+
+def creation_date(meta: bytes) -> str:
+    """The value of com.apple.quicktime.creationdate in the content of a QuickTime `meta` box (its names in `keys`, each value in the
+    `ilst` box numbered as its name is), or ""."""
+    listed, number = io.BytesIO(meta), 0
+    parts = {kind: (start, end) for kind, start, end in boxes(listed, 0, len(meta))}
+    if b"keys" not in parts or b"ilst" not in parts:
+        return ""
+    at = parts[b"keys"][0] + 8  # after the version and the count
+    while at + 8 <= parts[b"keys"][1]:
+        (size,) = struct.unpack_from(">I", meta, at)
+        if size < 8:
+            return ""
+        number += 1
+        if meta[at + 8:at + size] == CREATION_DATE:
+            break
+        at += size
+    else:
+        return ""
+    for kind, start, end in boxes(listed, *parts[b"ilst"]):
+        if struct.unpack(">I", kind)[0] == number:
+            for inner, value, stop in boxes(listed, start, end):
+                if inner == b"data":
+                    return meta[value + 8:stop].decode("utf-8", "replace").strip()
+    return ""
+
+
+def video_time(path: Path) -> Optional[Tuple[str, str]]:
+    """capture_time for a QuickTime or MP4 video."""
+    header = None
+    try:
+        with open(path, "rb") as handle:
+            movie = next(((start, end) for kind, start, end in boxes(handle, 0, os.fstat(handle.fileno()).st_size) if kind == b"moov"), None)
+            for kind, start, end in list(boxes(handle, *movie)) if movie else []:
+                handle.seek(start)
+                if kind == b"meta" and end - start <= READ_BYTES:
+                    found = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)T(\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|([+-]\d\d):?(\d\d))", creation_date(handle.read(end - start)))
+                    if found:
+                        year, month, day, clock, hours, minutes = found.groups()
+                        return f"{year}:{month}:{day} {clock}", f"{hours or '+00'}:{minutes or '00'}"
+                elif kind == b"mvhd":
+                    content = handle.read(12)
+                    (header,) = struct.unpack_from(">Q" if content[:1] == b"\x01" else ">I", content, 4)
+        taken = QUICKTIME_EPOCH + timedelta(seconds=header or 0)
+    except (OSError, struct.error, OverflowError):
+        return None
+    # none was written (0), or it counts from another year than 1904: neither is when the video was taken
+    return (taken.strftime("%Y:%m:%d %H:%M:%S"), "+00:00") if taken.year >= 1970 else None
+
+
 def capture_time(path: Path) -> Optional[Tuple[str, str]]:
     """(the capture time as the file writes it, `YYYY:MM:DD HH:MM:SS`, and its UTC offset as `+HH:MM` or "" when it has none),
     or None when the file has no capture time we can read."""
+    if pp.media_of(path.name) == "videos":
+        return video_time(path)
     try:
         with open(path, "rb") as handle:
             data = handle.read(READ_BYTES)

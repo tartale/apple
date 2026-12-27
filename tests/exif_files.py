@@ -28,3 +28,19 @@ def jpeg_taken(path: Path, taken: str, mtime: float, offset: str = "", size: int
     path.write_bytes(data + b"\x00" * max(size - len(data), 0))
     os.utime(path, (mtime, mtime))
     return path
+
+
+def box(kind: bytes, content: bytes, wide: bool = False) -> bytes:
+    """A box of a QuickTime or MP4 file; wide writes its size in 64 bits, as a file does for a large one."""
+    return struct.pack(">I4sQ", 1, kind, len(content) + 16) + content if wide else struct.pack(">I4s", len(content) + 8, kind) + content
+
+
+def video(created: int = 0, date: str = "", version: int = 0, wide: bool = False) -> bytes:
+    """A video whose movie header was created that many seconds after 1904, with the date an iPhone writes, after the video itself."""
+    header = struct.pack(">B3xQQ", 1, created, created) if version else struct.pack(">B3xII", 0, created, created)
+    names = [b"com.apple.quicktime.make", b"com.apple.quicktime.creationdate"]
+    values = [b"Apple", date.encode()]
+    keys = box(b"keys", struct.pack(">II", 0, len(names)) + b"".join(box(b"mdta", name) for name in names))
+    listed = box(b"ilst", b"".join(box(struct.pack(">I", number), box(b"data", struct.pack(">II", 1, 0) + value)) for number, value in enumerate(values, 1)))
+    meta = box(b"meta", box(b"hdlr", b"\0" * 24) + keys + listed) if date else b""
+    return box(b"ftyp", b"qt  \0\0\0\0qt  ") + box(b"mdat", b"\0" * 5000, wide) + box(b"moov", box(b"mvhd", header + b"\0" * 80) + box(b"trak", b"\0" * 40) + meta)

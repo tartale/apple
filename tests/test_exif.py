@@ -11,7 +11,8 @@ from typer.testing import CliRunner
 from apple.cli import app
 from apple.photos import exif
 from apple.photos import recover_cache as cache_module
-from exif_files import jpeg_taken, tiff_with
+from apple.photos.folder_photos import folder_photos
+from exif_files import jpeg_taken, tiff_with, video
 from test_powerphotos import A, add_photos, mac, make_library, scratch_root  # noqa: F401
 
 runner = CliRunner()
@@ -148,3 +149,36 @@ def test_a_refresh_narrowed_by_name_opens_only_the_named_files_and_keeps_the_cac
     assert reads == []  # the other's capture time is still cached
     runner.invoke(app, [*options, "--name", "b"])  # without a refresh, only the named file would be opened, and it is cached
     assert reads == []
+
+
+SECONDS_1904 = 2082844800  # from 1904, which a movie header counts from, to 1970
+
+
+def test_a_video_is_dated_by_the_date_an_iphone_writes_or_else_by_its_header(tmp_path):
+    header = int(unix("2018-06-01 20:00:00")) + SECONDS_1904
+    cases = {
+        "iphone.MOV": (video(header, "2018-06-01T14:00:00-0600"), ("2018:06:01 14:00:00", "-06:00")),
+        "colon.mov": (video(header, "2018-06-01T14:00:00.250+05:30"), ("2018:06:01 14:00:00", "+05:30")),
+        "zulu.mov": (video(header, "2018-06-01T14:00:00Z"), ("2018:06:01 14:00:00", "+00:00")),
+        "unreadable-date.mov": (video(header, "last summer"), ("2018:06:01 20:00:00", "+00:00")),
+        "camera.mp4": (video(header), ("2018:06:01 20:00:00", "+00:00")),
+        "long.mp4": (video(header, version=1, wide=True), ("2018:06:01 20:00:00", "+00:00")),
+        "never-set.mp4": (video(0), None),
+        "wrong-epoch.mp4": (video(header - SECONDS_1904), None),
+        "cut-off.mov": (video(header)[:5030], None),
+        "junk.mov": (b"\0\0\0\2junk" * 9, None),
+        "empty.mov": (b"", None),
+        "old.avi": (b"RIFF\0\0\0\0AVI LIST", None),
+    }
+    for name, (content, expected) in cases.items():
+        (tmp_path / name).write_bytes(content)
+        assert exif.capture_time(tmp_path / name) == expected, name
+
+
+def test_a_folder_dates_its_videos_by_their_own_metadata_when_asked_for(tmp_path):
+    path = tmp_path / "in" / "clip.mov"
+    path.parent.mkdir()
+    path.write_bytes(video(0, "2018-12-31T22:00:00-0600"))
+    os.utime(path, (unix("2024-05-05 00:00:00"),) * 2)
+    dates = [[key[0] for key in folder_photos(tmp_path / "in", exif=exif_asked).visible] for exif_asked in (True, True, False)]  # the second from the cache
+    assert dates == [["2019-01-01 04:00:00"], ["2019-01-01 04:00:00"], ["2024-05-05 00:00:00"]]
