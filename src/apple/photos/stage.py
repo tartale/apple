@@ -24,8 +24,6 @@ from apple.photos.recover import BATCH_SIZE, batches_of, expand_sources, found_r
 from apple.photos.recover_sources import IGNORED_FOLDERS, PACKAGES, Found, has_database
 
 MANIFEST = "staged.csv"  # batch,name,source: where each link in the batches came from
-STILLS = (".heic", ".jpg", ".jpeg")  # the photo of a Live Photo, the likelier first
-CLIPS = (".mov", ".mp4")  # its video
 
 
 class Stage:
@@ -127,32 +125,6 @@ class Target(NamedTuple):
 
 def batches(number: int) -> str:
     return f"{number} batch" + ("" if number == 1 else "es")
-
-
-def live_photo_videos(files: dict) -> Dict[str, str]:
-    """The photo's file -> the video's, for each Live Photo among the files of a folder ({photo: [path]}): a photo and a video in the
-    same folder with the same name but for the ending. They are one photo, which Photos makes of them when they are imported together."""
-    beside: Dict[tuple, Dict[str, str]] = {}
-    for path in (path for paths in files.values() for path in paths):
-        folder, name = os.path.split(path)
-        stem, ending = os.path.splitext(name)
-        if ending.lower() in STILLS + CLIPS:
-            beside.setdefault((folder, stem.lower()), {})[ending.lower()] = path
-    found = {}
-    for endings in beside.values():
-        still = next((endings[ending] for ending in STILLS if ending in endings), None)
-        clip = next((endings[ending] for ending in CLIPS if ending in endings), None)
-        if still and clip:
-            found[still] = clip
-    return found
-
-
-def without_videos(photos: pp.Photos, clips: Dict[str, str]) -> pp.Photos:
-    """The photos of a folder without the videos of its Live Photos, and with the file that has one first among a photo's copies."""
-    halves = set(clips.values())
-    files = {key: sorted((path for path in paths if path not in halves), key=lambda path: path not in clips) for key, paths in photos.files.items()}
-    files = {key: paths for key, paths in files.items() if paths}
-    return photos._replace(files=files, visible=Counter({key: len(paths) for key, paths in files.items()}))
 
 
 def split_libraries(destination: str) -> Dict[str, Path]:
@@ -287,10 +259,7 @@ def stage_command(
         for folder in folders
     ]
     source = read[0] if len(read) == 1 else pp.merge_photos(read)
-    clips = live_photo_videos(source.files)
-    source = without_videos(source, clips)
-    if clips:
-        typer.echo(f"{count(len(clips), 'Live Photo')}: the video goes with its photo", err=True)
+    source, clips = folder_photos.with_live_photos(source)
     chosen = pp.of_media(within(source.visible, since, until, name), media.value)
     same_as = str(folders[0]) if len(folders) == 1 else f"the {len(folders)} folders"
     held: Dict[str, pp.Photos] = {}

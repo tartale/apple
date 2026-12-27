@@ -1913,3 +1913,25 @@ def test_an_import_error_that_is_not_a_timeout_is_not_retried(monkeypatch):
     monkeypatch.setattr(recover_module, "import_files", import_files)
     with pytest.raises(pp.PowerPhotosError):
         recover_module.import_unstuck([Found("folder", ["/x/a.heic"], 1), Found("folder", ["/x/b.heic"], 1)], object(), [])
+
+
+def test_import_takes_the_two_files_of_a_live_photo_together_as_one_photo(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [(WHEN, 100, "IMG_9.HEIC")])
+    folder = tmp_path / "backup"
+    for name in ("IMG_1.HEIC", "IMG_1.MOV", "IMG_2.HEIC", "IMG_2.MOV", "IMG_9.HEIC", "IMG_9.MOV", "clip.mov"):
+        make_file(folder / name)
+    opened(monkeypatch, mac.libraries["Source"])
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--batch-size", "1"])
+    assert result.exit_code == 0 and "3 Live Photos: the video goes with its photo" in result.output
+    calls = [[Path(path).name for path in call[0]] for call in mac.calls("import-photos.applescript")]
+    assert calls == [["IMG_1.HEIC", "IMG_1.MOV"], ["IMG_2.HEIC", "IMG_2.MOV"], ["clip.mov"]]  # the library has IMG_9, so not its video either
+
+
+def test_a_live_photo_asked_for_by_the_name_of_its_photo_brings_its_video(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = tmp_path / "backup"
+    for name in ("IMG_1.HEIC", "IMG_1.MOV", "IMG_2.HEIC", "IMG_2.MOV"):
+        make_file(folder / name)
+    opened(monkeypatch, mac.libraries["Source"])
+    assert runner.invoke(app, ["photos", "import", str(folder), "Source", "--name", "IMG_1.HEIC"]).exit_code == 0
+    assert [[Path(path).name for path in call[0]] for call in mac.calls("import-photos.applescript")] == [["IMG_1.HEIC", "IMG_1.MOV"]]

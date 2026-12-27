@@ -8,11 +8,12 @@ linked folders are followed, as `find` does, and a file hard-linked into many sn
 cache `find` uses (see recover_cache): a directory whose modification time is what it was is not listed again, which is quick
 but does not notice a file written over in place; refresh reads everything again.
 """
+import os
 import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from apple.photos import exif as exif_module
 from apple.photos import image_size as image_size_module
@@ -21,6 +22,34 @@ from apple.photos import powerphotos as pp
 from apple.photos.progress import Progress, duration
 from apple.photos.recover_cache import Cache, fingerprint
 from apple.photos.recover_sources import IGNORED_FOLDERS, PACKAGES, has_database, resolve, walk
+
+STILLS = (".heic", ".jpg", ".jpeg")  # the photo of a Live Photo, the likelier first
+CLIPS = (".mov", ".mp4")  # its video
+
+
+def with_live_photos(photos: pp.Photos) -> Tuple[pp.Photos, Dict[str, str]]:
+    """The photos of a folder with each Live Photo as the one photo it is, and {the file of its photo: the file of its video}: the
+    videos are no photos of their own, and of a photo's copies the one that has a video is first. A Live Photo is a photo and a video in
+    the same folder with the same name but for the ending; Photos makes one of them when they are imported together."""
+    beside: Dict[tuple, Dict[str, str]] = {}
+    for path in (path for paths in photos.files.values() for path in paths):
+        folder, name = os.path.split(path)
+        stem, ending = os.path.splitext(name)
+        if ending.lower() in STILLS + CLIPS:
+            beside.setdefault((folder, stem.lower()), {})[ending.lower()] = path
+    clips = {}
+    for endings in beside.values():
+        still = next((endings[ending] for ending in STILLS if ending in endings), None)
+        clip = next((endings[ending] for ending in CLIPS if ending in endings), None)
+        if still and clip:
+            clips[still] = clip
+    if not clips:
+        return photos, clips
+    Progress().line(f"{len(clips):,} Live Photo{'' if len(clips) == 1 else 's'}: the video goes with its photo")
+    halves = set(clips.values())
+    files = {key: sorted((path for path in paths if path not in halves), key=lambda path: path not in clips) for key, paths in photos.files.items()}
+    files = {key: paths for key, paths in files.items() if paths}
+    return photos._replace(files=files, visible=Counter({key: len(paths) for key, paths in files.items()})), clips
 
 
 def is_folder(text: str) -> bool:
