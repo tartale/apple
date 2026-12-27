@@ -33,11 +33,11 @@ on run argv
 	end repeat
 	if (count of batch) > 0 then set present to present & my deleteBatch(libraryName, batch)
 
-	set report to ""
+	set missingLines to ""
 	repeat with anId in listedIds
-		if present does not contain (linefeed & (contents of anId) & linefeed) then set report to report & "missing" & tab & (contents of anId) & linefeed
+		if present does not contain (linefeed & (contents of anId) & linefeed) then set missingLines to missingLines & "missing" & tab & (contents of anId) & linefeed
 	end repeat
-	return report & "deleted " & deletedTotal
+	return missingLines & "deleted " & deletedTotal
 end run
 
 -- Deletes the photos with these identifiers; returns the identifiers it found, one to a line.

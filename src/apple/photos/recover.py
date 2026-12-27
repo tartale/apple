@@ -3,7 +3,6 @@
 A library keeps a placeholder for a photo whose original it does not hold (a photo shared with you in Messages and never
 saved, for one). The places to look are in recover_sources.py; the caller says which to search.
 """
-import contextlib
 import csv
 import fnmatch
 import json
@@ -25,7 +24,6 @@ from apple.photos.progress import Progress, duration
 from apple.photos.recover_cache import Cache
 from apple.photos.library_commands import DateFormat, DiffFormat, DiffModeOption, ExplainOption, IgnoreTrashOption, Media, cell_text, count, fail, find_library, folder_listing, ids_for, known_libraries, library_paths, need, parse_mode, plan_write, read_libraries, row_key, within, NameOption, PreferOption, trash_ids
 from apple.photos.prefer import Prefer
-from apple.photos.stage import Stage
 from apple.photos.recover_sources import DEFAULT, SNAPSHOTS, Found, build_sources, has_wildcard, import_files, parse_search
 from apple.platform import require_macos
 
@@ -546,10 +544,6 @@ def import_found_command(
         typer.Option("--map", help="OLD=NEW, a translation of the start of the paths the list gives (it has them as the machine that searched saw them), such as /volume1=/Volumes. Repeat for several; for each path the first one, in the order given, whose OLD starts it is used, so put specific ones before general ones. A path that exists as written is left alone. Without --map, APPLE_PHOTOS_RECOVER_MAPPINGS, which holds OLD=NEW entries separated by spaces and read as a shell reads words, so one value can be shared by the machines."),
     ] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Import nothing; report what would be imported. Same as DRY_RUN=true.")] = False,
-    stage_dir: Annotated[
-        Optional[Path],
-        typer.Option("--stage-dir", help="Do not import: make a folder here for each batch (batch-0001, batch-0002, ...) with a hard link to each of its files, to import into Photos yourself, a batch at a time. It must be inside the mount the files are on (a share is a mount of its own, even on the same NAS), and one that supports hard links. A folder that holds the batches of an earlier run is gone on from (files already linked are left out). Not with --prefer."),
-    ] = None,
     name: NameOption = None,
     since: Annotated[Optional[datetime], typer.Option(help="Only photos from this date on (YYYY-MM-DD).", formats=DateFormat)] = None,
     until: Annotated[Optional[datetime], typer.Option(help="Only photos up to and including this date (YYYY-MM-DD).", formats=DateFormat)] = None,
@@ -591,12 +585,6 @@ def import_found_command(
     only_missing = folder and not all_files
     if (explain or ignore_trash or prefer != Prefer.none) and folder and all_files:
         raise typer.BadParameter("--explain, --ignore-trash and --prefer are about the files the destination lacks, which --all does not work out")
-    if stage_dir and prefer != Prefer.none:
-        raise typer.BadParameter("--stage-dir only links files to import; --prefer also moves photos to Recently Deleted, which takes Photos")
-    try:
-        stage = Stage(stage_dir.expanduser()) if stage_dir else None
-    except ValueError as error:
-        raise typer.BadParameter(str(error))
     match = parse_mode(diff_mode)
     dry = is_dry_run(dry_run)
     if Path(destination).expanduser().is_dir():
@@ -614,10 +602,10 @@ def import_found_command(
             for number, one in enumerate(folders, 1):
                 if len(folders) > 1:
                     typer.echo(f"Folder {number} of {len(folders)}: {one}", err=True)
-                    if totals.imported and not dry and not stage:
+                    if totals.imported and not dry:
                         wait_until_settled(path, settle_timeout, lambda text: typer.echo(text, err=True))  # so that the library's database shows what was just imported
                 listed = folder_listing([one], path if only_missing else None, since, until, media, match, refresh, explain, destination, ignore_trash, name, prefer)
-                done = import_listed(listed, str(one), destination, path, dry, [], since, until, media, format, name, limit, session, True, format == DiffFormat.text, settle_timeout, stage)
+                done = import_listed(listed, str(one), destination, path, dry, [], since, until, media, format, name, limit, session, True, format == DiffFormat.text, settle_timeout)
                 totals = totals + done
                 if done.errors and number < len(folders):
                     typer.echo(f"Stopped after folder {number} of {len(folders)}, which had errors; not reached: {', '.join(str(left) for left in folders[number:])}", err=True)
@@ -626,15 +614,15 @@ def import_found_command(
             session.close()
         if format != DiffFormat.text:
             print_recover(totals.rows, format)
-        finish(totals, dry, bool(stage))
+        finish(totals, dry)
         return
     mapping = parse_map(map_paths)
     listed = load_list(source)
     if prefer != Prefer.none:
         listed = prefer_for_list(listed, mapping, path, prefer, match, since, until, media, name)
-    done = import_listed(listed, source, destination, path, dry, mapping, since, until, media, format, name, limit, stage=stage)
+    done = import_listed(listed, source, destination, path, dry, mapping, since, until, media, format, name, limit)
     if done is not None:
-        finish(done, dry, bool(stage))
+        finish(done, dry)
 
 
 def prefer_for_list(listed: List[dict], mapping: List[tuple], library: Path, prefer: Prefer, match: matching.Mode,
@@ -762,12 +750,12 @@ def present(found: List[Found]) -> Tuple[List[Found], List[Found], List[str]]:
     return here, gone, denied
 
 
-def finish(totals: Totals, dry: bool, staged: bool = False) -> None:
+def finish(totals: Totals, dry: bool) -> None:
     """The last line of an import, from what it came to, and its exit status."""
     missing = len(totals.rows) - totals.already
     skipped = missing - totals.imported - totals.errors  # no original was found, or the answer was no
     typer.echo(
-        f"{'Linked' if staged else 'Imported'} {totals.imported} of {missing} missing files; {count(totals.errors, 'error')}, {skipped} skipped"
+        f"Imported {totals.imported} of {missing} missing files; {count(totals.errors, 'error')}, {skipped} skipped"
         + (" [dry run]" if dry and totals.hits else ""),
         err=True,
     )
@@ -777,8 +765,7 @@ def finish(totals: Totals, dry: bool, staged: bool = False) -> None:
 
 def import_listed(listed: List[dict], list_name: str, target: Optional[str], path: Path, dry: bool, mapping: List[tuple],
                   since: Optional[datetime], until: Optional[datetime], media: Media, format: DiffFormat, name_filter: Optional[List[str]] = None, batch_size: BatchLimit = BatchLimit(photos=500),
-                  session: Optional[PhotosSession] = None, late_checks: bool = False, show_rows: bool = True, settle_minutes: float = SETTLE_MINUTES,
-                  stage: Optional[Stage] = None) -> Optional[Totals]:
+                  session: Optional[PhotosSession] = None, late_checks: bool = False, show_rows: bool = True, settle_minutes: float = SETTLE_MINUTES) -> Optional[Totals]:
     """Import the originals the listed rows (from read_list) say where to find, as import does, into the library target (at
     path) unless dry: a list's rows and a folder's files are imported the same way. list_name is what the rows came from. session
     is the Photos to use (one is made and put away here without it); late_checks leaves the check that a folder's files exist to
@@ -841,22 +828,15 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
             need(known_libraries(), target)  # before anything is imported: PowerPhotos moves them to the trash
     if hits and not dry:
         try:
-            if not stage:
-                session.ensure()
+            session.ensure()
             plain = [found for found in hits if all(found is not other for other, _ in forced)]
-            if stage:
-                new = [found for found in plain if not stage.is_linked(found)]
-                if len(new) < len(plain):
-                    progress.line(f"{count(len(plain) - len(new), 'photo')} already linked in {stage.folder}, from an earlier run; they are left as they are")
-                plain = new
             runs = batches_of(plain, batch_size)
             progress.line(
-                (f"Linking {len(plain)} photos in {stage.folder}" if stage else f"Importing {len(hits)} photos into {target}")
-                + (f" in {len(runs)} batches of at most {batch_size}" if len(runs) > 1 else "")
-                + ("" if stage else "; Photos shows no progress, so this can take a while ...")
+                f"Importing {len(hits)} photos into {target}" + (f" in {len(runs)} batches of at most {batch_size}" if len(runs) > 1 else "")
+                + "; Photos shows no progress, so this can take a while ..."
             )
             try:
-                with (contextlib.nullcontext() if stage else pp.one_at_a_time()):
+                with pp.one_at_a_time():
                     left = len(plain) + len(forced)
                     try:
                         for number, run in enumerate(runs, 1):
@@ -867,14 +847,12 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
                                 if gone or unreadable:
                                     typer.echo(f"{count(len(gone) + len(unreadable), 'file')} not there to import when batch {number} was reached:\n" + "\n".join([f"  {item.files[0]}" for item in gone] + [f"  {path_}" for path_ in unreadable]), err=True)
                             before = len(skipped)
-                            done = (stage.batch(run) if stage else import_unstuck(run, session, skipped)) if run else 0
+                            done = import_unstuck(run, session, skipped) if run else 0
                             imported += done
                             errors += len(skipped) - before
                             already += max(len(run) - done - (len(skipped) - before), 0)  # Photos had these: they were not missing after all
                             left -= len(run)
-                            if stage:
-                                typer.echo(f"Batch {number} of {len(runs)}: {count(done, 'photo')} linked in {stage.last} ({len(plain) - left} of {len(plain)} photos so far)", err=True)
-                            elif len(runs) > 1:
+                            if len(runs) > 1:
                                 typer.echo(f"Batch {number} of {len(runs)}: Photos imported {done} of {len(run)} ({len(plain) - left} of {len(plain)} photos so far)", err=True)
                                 if number < len(runs) and not wait_until_settled(path, settle_minutes, lambda text: typer.echo(text, err=True)):
                                     typer.echo(f"The library was still changing after {settle_minutes:g} minutes; going on with the next batch.", err=True)
@@ -889,16 +867,16 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
                             else:
                                 errors += len(forced) - wrote
                                 typer.echo(f"Photos imported {wrote} of {len(forced)} preferred files, so nothing was moved to Recently Deleted", err=True)
-                    except (pp.PowerPhotosError, OSError) as error:
+                    except pp.PowerPhotosError as error:
                         errors += left
-                        typer.echo(f"{'Linking' if stage else 'Photos'} failed{'' if stage else ' to import'}: {error}" + (f" Stopped with {count(left, 'photo')} not imported; " + ("the batches before it are linked in " + str(stage.folder) if stage else "the batches before it are in the library, and running the same command again imports the rest") + "." if imported else ""), err=True)
+                        typer.echo(f"Photos failed to import: {error}" + (f" Stopped with {count(left, 'photo')} not imported; the batches before it are in the library, and running the same command again imports the rest." if imported else ""), err=True)
             except pp.Busy as error:
                 fail(str(error))
         finally:
             if own_session:
                 session.close()
     if hits and dry and len(batches_of(hits, batch_size)) > 1:
-        typer.echo(f"Would {'link' if stage else 'import'} {len(hits)} photos in {len(batches_of(hits, batch_size))} batches of at most {batch_size}" + ("" if stage else ", waiting for the library to settle after each") + " [dry run]", err=True)
+        typer.echo(f"Would import {len(hits)} photos in {len(batches_of(hits, batch_size))} batches of at most {batch_size}, waiting for the library to settle after each [dry run]", err=True)
     return Totals(rows, already, imported, errors, bool(hits))
 
 

@@ -3,7 +3,7 @@ from typing import Annotated
 
 import typer
 
-from apple.photos import library_commands, library_upgrade, recover
+from apple.photos import library_commands, library_upgrade, recover, stage
 from apple.photos.backup import run as backup_run
 from apple.photos.organize import run as organize_run
 
@@ -46,5 +46,6 @@ app.command("match")(library_commands.match_command)
 app.command("missing")(recover.missing_command)
 app.command("find")(recover.find_command)
 app.command("import")(recover.import_found_command)
+app.command("stage")(stage.stage_command)
 app.command("copy")(library_commands.copy_command)
 app.command("split")(library_commands.split_command)

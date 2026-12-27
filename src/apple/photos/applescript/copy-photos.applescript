@@ -22,18 +22,18 @@ on run argv
 		set extensionList to {""} -- no filter on the file name
 	end if
 
-	set wanted to {}
+	set wantedPhotos to {}
 	with timeout of timeoutSeconds seconds
 		tell application "PowerPhotos"
 			set sourceLibrary to my libraryNamed(sourceName)
 			set destinationLibrary to my libraryNamed(destinationName)
 			repeat with anExtension in extensionList
-				set wanted to wanted & (my matching(sourceLibrary, sinceDate, beforeDate, contents of anExtension))
+				set wantedPhotos to wantedPhotos & (my matching(sourceLibrary, sinceDate, beforeDate, contents of anExtension))
 			end repeat
-			if (count of wanted) > 0 then duplicate wanted to destinationLibrary with skip duplicates
+			if (count of wantedPhotos) > 0 then duplicate wantedPhotos to destinationLibrary with skip duplicates
 		end tell
 	end timeout
-	return "found " & (count of wanted)
+	return "found " & (count of wantedPhotos)
 end run
 
 -- The photos of a library in the date range whose file name ends with anExtension ("" for any file name)
@@ -55,13 +55,13 @@ end matching
 on parseDate(isoText)
 	if isoText is "-" then return missing value
 	set AppleScript's text item delimiters to "-"
-	set parts to text items of isoText
+	set dateParts to text items of isoText
 	set AppleScript's text item delimiters to ""
 	set theDate to current date
 	set day of theDate to 1
-	set year of theDate to (item 1 of parts) as integer
-	set month of theDate to (item 2 of parts) as integer
-	set day of theDate to (item 3 of parts) as integer
+	set year of theDate to (item 1 of dateParts) as integer
+	set month of theDate to (item 2 of dateParts) as integer
+	set day of theDate to (item 3 of dateParts) as integer
 	set time of theDate to 0
 	return theDate
 end parseDate
@@ -69,10 +69,10 @@ end parseDate
 -- A library is named "Name", or "Group<TAB>Name" for the library Name in the library group Group.
 on libraryNamed(spec)
 	set AppleScript's text item delimiters to tab
-	set parts to text items of spec
+	set nameParts to text items of spec
 	set AppleScript's text item delimiters to ""
 	tell application "PowerPhotos"
-		if (count of parts) is 2 then return library (item 2 of parts) of library group (item 1 of parts)
+		if (count of nameParts) is 2 then return library (item 2 of nameParts) of library group (item 1 of nameParts)
 		return library spec
 	end tell
 end libraryNamed

@@ -30,14 +30,15 @@ def is_folder(text: str) -> bool:
 
 
 def folder_photos(folder: Path, say: Optional[Callable[[str], None]] = None, refresh: bool = False, exif: bool = False, dimensions: bool = False,
-                  name_filter: Optional[List[str]] = None) -> pp.Photos:
+                  name_filter: Optional[List[str]] = None, exclude: Optional[Path] = None) -> pp.Photos:
     """The photos and videos below folder as a pp.Photos: all visible, none hidden, burst or shared, and with no original
     missing; `files` gives each one's paths (every copy, in order), which for a library are paths below it. say(text) is told
     the notes of the walk. With refresh the cache is not used, and the result is saved. With exif a photo is dated by the capture
     time in its own metadata, as Photos dates it on import, when it has one (a file's capture time is cached with its modification time
     and size, so a file is opened again only when it changed). With dimensions each photo's pixel size is read from its header and
     kept, cached the same way, under `dims` in ids. With name_filter (patterns, see pp.named) only the files with a matching name are
-    returned and have their capture time and pixel size read, so a refresh re-reads those and keeps what the cache holds for the others."""
+    returned and have their capture time and pixel size read, so a refresh re-reads those and keeps what the cache holds for the others.
+    exclude is a folder inside it that is not read."""
     path = folder.expanduser()
     progress, started, files, paths = Progress(), time.monotonic(), Counter(), {}
     real = resolve(path) or path
@@ -55,9 +56,10 @@ def folder_photos(folder: Path, say: Optional[Callable[[str], None]] = None, ref
     kept_sizes = (stored.get(dims_key) or ({},))[0] if dimensions and name_filter else {}
     new_dates, new_sizes = dict(kept_dates), dict(kept_sizes)
     dimensions_of: dict = {}
+    left_out = exclude.expanduser().resolve() if exclude else None
 
     def skip(logical: Path, real: Path) -> bool:
-        return logical.name in IGNORED_FOLDERS or logical.name.endswith(PACKAGES) or has_database(real)
+        return logical.name in IGNORED_FOLDERS or logical.name.endswith(PACKAGES) or has_database(real) or (left_out is not None and real.resolve() == left_out)
 
     count = 0
     for entry in walk(real, skip, "all", say or (lambda text: progress.line(text)), logical_root=path, seen_directories=set(), seen_files=set(),

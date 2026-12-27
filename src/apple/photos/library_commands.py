@@ -138,7 +138,8 @@ def looks_like_a_path(text: str) -> bool:
 
 def group_members(name: str) -> Optional[list]:
     """The names of the libraries of the PowerPhotos library group called name, or None when name is a path, a library or no group.
-    A name that is both a library and a group is an error: it is not clear which is meant."""
+    A name that is both a library and a group is an error: it is not clear which is meant. A `/` at the end (`Group/`) is left off."""
+    name = name.rstrip("/") or name
     if Path(name).expanduser().is_dir() or looks_like_a_path(name):
         return None
     require_macos()
@@ -1719,7 +1720,7 @@ def split_command(
             if source and group_members(source) is not None:
                 raise typer.BadParameter(f"{source} is a PowerPhotos library group: split takes one library as its source")
             if "{" not in destination_name and group_members(destination_name) is not None:  # a library group: its libraries are named for the year
-                destination_name = f"{destination_name}/{{media}}-{{year}}"
+                destination_name = f"{destination_name.rstrip('/')}/{{media}}-{{year}}"
             source_data = read_library(libraries, source) if source and (skip_complete or max_bytes or check) else None
             if check:
                 if source and source_data is None:

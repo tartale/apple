@@ -2191,3 +2191,15 @@ def test_outdated_defaults_to_the_default_library_whatever_the_newest_is(mac, mo
 def test_the_default_library_is_not_a_reason_to_refuse_the_plain_listing(mac, monkeypatch):
     monkeypatch.setenv("APPLE_PHOTOS_DEFAULT_LIBRARY", "photos-2018")
     assert runner.invoke(app, ["photos", "libraries"]).exit_code == 0
+
+
+def test_no_plain_word_is_a_variable_inside_a_powerphotos_or_photos_block():
+    """In a `tell application` block a word the application defines (PowerPhotos has a `report` class) is that and not the variable,
+    and an update of the application can add one, so a variable used there is named with two words, like missingLines."""
+    for script in sorted(pp.APPLESCRIPTS.glob("*.applescript")):
+        code = re.sub(r'"(?:\\.|[^"\\])*"', '""', script.read_text(encoding="utf-8"))
+        code = re.sub(r"--.*", "", code)
+        variables = set(re.findall(r"\bset (?:end of )?(\w+) to\b", code)) | set(re.findall(r"\brepeat with (\w+) ", code))
+        blocks = " ".join(re.findall(r'(?ms)^[ \t]*tell application ""$(.*?)^[ \t]*end tell', code))
+        plain = {name for name in variables if name.islower() and len(name) > 1 and re.search(rf"\b{name}\b", blocks)}
+        assert not plain, f"{script.name}: {plain}"
