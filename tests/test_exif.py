@@ -2,6 +2,7 @@
 import io
 import csv
 import os
+import struct
 import time
 from datetime import datetime, timezone
 
@@ -12,7 +13,7 @@ from apple.cli import app
 from apple.photos import exif
 from apple.photos import recover_cache as cache_module
 from apple.photos.folder_photos import folder_photos
-from exif_files import jpeg_taken, tiff_with, video
+from exif_files import jpeg_taken, png, tiff_with, video, xmp
 from test_powerphotos import A, add_photos, mac, make_library, scratch_root  # noqa: F401
 
 runner = CliRunner()
@@ -182,3 +183,38 @@ def test_a_folder_dates_its_videos_by_their_own_metadata_when_asked_for(tmp_path
     os.utime(path, (unix("2024-05-05 00:00:00"),) * 2)
     dates = [[key[0] for key in folder_photos(tmp_path / "in", exif=exif_asked).visible] for exif_asked in (True, True, False)]  # the second from the cache
     assert dates == [["2019-01-01 04:00:00"], ["2019-01-01 04:00:00"], ["2024-05-05 00:00:00"]]
+
+
+def test_a_png_is_dated_by_its_exif_or_else_its_xmp(tmp_path):
+    exif_chunk = (b"eXIf", tiff_with("2018:06:01 14:00:00", offset="-06:00"))
+    created = xmp('xmp:CreateDate="2017-01-02T03:04:05+01:00"/>')
+    cases = {
+        "screenshot.png": (png(exif_chunk), ("2018:06:01 14:00:00", "-06:00")),
+        "both.png": (png(created, exif_chunk), ("2018:06:01 14:00:00", "-06:00")),
+        "attribute.png": (png(created), ("2017:01:02 03:04:05", "+01:00")),
+        "element.png": (png(xmp("><xmp:CreateDate>2017-01-02T03:04</xmp:CreateDate></rdf:Description>")), ("2017:01:02 03:04:00", "")),
+        "compressed.png": (png(xmp('xmp:CreateDate="2017-01-02T03:04:05Z"/>', compressed=True)), ("2017:01:02 03:04:05", "+00:00")),
+        "taken-first.png": (png(xmp('xmp:CreateDate="2020-01-01T00:00:00" photoshop:DateCreated="2016-01-01T00:00:00"/>')), ("2016:01:01 00:00:00", "")),
+        "only-a-day.png": (png(xmp('photoshop:DateCreated="2016-01-01"/>')), None),
+        "saved.png": (png((b"tEXt", b"Creation Time\x002018:06:01 14:00:00"), (b"tIME", struct.pack(">HBBBBB", 2018, 6, 1, 14, 0, 0))), None),
+        "bare.png": (png(), None),
+        "cut-off.png": (png(exif_chunk)[:-40], None),
+        "damaged.png": (png((b"iTXt", b"XML:com.adobe.xmp\0\1\0\0\0not zlib")), None),
+    }
+    for name, (content, expected) in cases.items():
+        (tmp_path / name).write_bytes(content)
+        assert exif.capture_time(tmp_path / name) == expected, name
+
+
+def test_a_file_an_earlier_version_found_no_date_in_is_read_again_once(tmp_path, monkeypatch):
+    path = tmp_path / "in" / "a.png"
+    path.parent.mkdir()
+    path.write_bytes(png((b"eXIf", tiff_with("2018:06:01 14:00:00", offset="+00:00"))))
+    (path.parent / "none.png").write_bytes(png())
+    for file in path.parent.iterdir():
+        os.utime(file, (unix("2024-05-05 00:00:00"),) * 2)
+    key = cache_module.fingerprint("exif", str(path.parent.resolve()))
+    cache_module.Cache().put(key, {str(file.resolve()): [int(file.stat().st_mtime), file.stat().st_size] for file in path.parent.iterdir()})
+    assert ("2018-06-01 14:00:00", str(path.stat().st_size), "a.png") in folder_photos(path.parent, exif=True).visible
+    monkeypatch.setattr(exif, "capture_time", lambda file: pytest.fail(f"{file} was opened again"))
+    assert sorted(key[0] for key in folder_photos(path.parent, exif=True).visible) == ["2018-06-01 14:00:00", "2024-05-05 00:00:00"]

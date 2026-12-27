@@ -1,6 +1,7 @@
 """Files with the capture time in their EXIF block, as a camera writes it."""
 import os
 import struct
+import zlib
 from pathlib import Path
 
 
@@ -44,3 +45,15 @@ def video(created: int = 0, date: str = "", version: int = 0, wide: bool = False
     listed = box(b"ilst", b"".join(box(struct.pack(">I", number), box(b"data", struct.pack(">II", 1, 0) + value)) for number, value in enumerate(values, 1)))
     meta = box(b"meta", box(b"hdlr", b"\0" * 24) + keys + listed) if date else b""
     return box(b"ftyp", b"qt  \0\0\0\0qt  ") + box(b"mdat", b"\0" * 5000, wide) + box(b"moov", box(b"mvhd", header + b"\0" * 80) + box(b"trak", b"\0" * 40) + meta)
+
+
+def png(*chunks) -> bytes:
+    """A one-pixel PNG with these (type, content) chunks after its picture."""
+    parts = [(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0)), (b"IDAT", zlib.compress(b"\0\0")), *chunks, (b"IEND", b"")]
+    return b"\x89PNG\r\n\x1a\n" + b"".join(struct.pack(">I", len(content)) + kind + content + struct.pack(">I", zlib.crc32(kind + content)) for kind, content in parts)
+
+
+def xmp(properties: str, compressed: bool = False) -> tuple:
+    """The chunk of a PNG that holds an XMP packet with these attributes."""
+    packet = f'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" {properties}</rdf:RDF></x:xmpmeta>'.encode()
+    return b"iTXt", b"XML:com.adobe.xmp\0" + bytes([compressed, 0]) + b"\0\0" + (zlib.compress(packet) if compressed else packet)

@@ -76,7 +76,7 @@ def folder_photos(folder: Path, say: Optional[Callable[[str], None]] = None, ref
     listings, remember, counts = previous[0] if previous else {}, {}, {}
     exif_key = fingerprint("exif", str(real))
     prior = cache.get(exif_key) if exif else None
-    dates = prior[0] if prior else {}  # path -> [modification time, size, capture time, its offset], or just the first two when the file has none
+    dates = prior[0] if prior else {}  # path -> [modification time, size, capture time, its offset], with "" for the time when the file has none
     dims_key = fingerprint("dims", str(real))
     before = cache.get(dims_key) if dimensions else None
     sizes = before[0] if before else {}  # path -> [modification time, size, `<larger>x<smaller>`, or "" when it is not an image we can read]
@@ -101,9 +101,9 @@ def folder_photos(folder: Path, say: Optional[Callable[[str], None]] = None, ref
         if exif:
             stamp = [int(entry.status.st_mtime), entry.status.st_size]
             known = dates.get(str(entry.real))
-            taken = known[2:] if known and known[:2] == stamp else list(exif_module.capture_time(entry.real) or ())
+            taken = known[2:] if known and known[:2] == stamp and len(known) > 2 else list(exif_module.capture_time(entry.real) or ("",))
             new_dates[str(entry.real)] = stamp + taken
-            when = (exif_module.utc_of(*taken) if taken else None) or when
+            when = exif_module.utc_of(*taken) or when
         photo = (when, str(entry.status.st_size), entry.logical.name)
         if dimensions and pp.media_of(entry.logical.name) == "photos":
             stamp = [int(entry.status.st_mtime), entry.status.st_size]

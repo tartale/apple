@@ -5,14 +5,16 @@ corrected later, it is not the time Photos gives the photo on import. EXIF holds
 no time zone (newer files also have an offset); Photos reads it in the time zone the Mac is in, so that is how it is read here.
 
 Read: JPEG, HEIC and other files that carry an Exif block, and TIFF-based files (DNG and most raw formats) whose own header is
-the TIFF header; and QuickTime and MP4 videos (MOV, MP4, M4V, 3GP), whose `moov` box has the date an iPhone writes, with its offset
-(`com.apple.quicktime.creationdate`), or else the movie header's creation time, in UTC. A file with no readable capture time (a PNG, a
-GIF, an AVI) has none, and its modification time stands in.
+the TIFF header; PNG, whose `eXIf` chunk is such a block (a screenshot of an iPhone has one) and whose XMP can say when the picture was
+made (its text entries and its modification stamp are not read: they are mostly when the file was saved); and QuickTime and MP4 videos (MOV, MP4, M4V, 3GP), whose `moov` box has the date an iPhone writes, with its offset
+(`com.apple.quicktime.creationdate`), or else the movie header's creation time, in UTC. A file with no readable capture time (a GIF,
+an AVI) has none, and its modification time stands in.
 """
 import io
 import os
 import re
 import struct
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import BinaryIO, Dict, Iterator, Optional, Tuple
@@ -22,6 +24,8 @@ from apple.photos import powerphotos as pp
 READ_BYTES = 1 << 20  # the Exif block is at the start of the file, or just after its header in HEIC
 EXIF_IFD, DATE_TIME, DATE_TIME_ORIGINAL, DATE_TIME_DIGITIZED = 0x8769, 0x0132, 0x9003, 0x9004
 OFFSET_ORIGINAL, OFFSET_DIGITIZED = 0x9011, 0x9012
+PNG = b"\x89PNG\r\n\x1a\n"
+XMP_DATES = (b"exif:DateTimeOriginal", b"photoshop:DateCreated", b"xmp:CreateDate")  # the one to take first
 QUICKTIME_EPOCH = datetime(1904, 1, 1, tzinfo=timezone.utc)  # what a movie header counts its seconds from
 CREATION_DATE = b"com.apple.quicktime.creationdate"
 SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}
@@ -61,6 +65,52 @@ def text_of(data: bytes, entry: Optional[Tuple[int, int, int]]) -> str:
     if entry is None or entry[0] != 2:
         return ""
     return data[entry[2]:entry[2] + entry[1]].split(b"\x00")[0].decode("ascii", "replace").strip()
+
+
+def iso_time(text: str) -> Optional[Tuple[str, str]]:
+    """capture_time's form of a date as `2018-06-01T14:00:00-06:00`, whose seconds and offset (`Z`, `-0600`) can be left out; None
+    for anything else, a date with no time included."""
+    found = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)T(\d\d:\d\d)(:\d\d)?(?:\.\d+)?(?:(Z)|([+-]\d\d):?(\d\d))?", text.strip())
+    if not found:
+        return None
+    year, month, day, clock, seconds, zulu, hours, minutes = found.groups()
+    return f"{year}:{month}:{day} {clock}{seconds or ':00'}", "+00:00" if zulu else f"{hours}:{minutes}" if hours else ""
+
+
+def xmp_time(packet: bytes) -> Optional[Tuple[str, str]]:
+    """The date in an XMP packet, whose properties are written as attributes or as elements."""
+    for name in XMP_DATES:
+        for value in re.findall(re.escape(name) + rb"""(?:\s*=\s*["']|\s*>)([^"'<]*)""", packet):
+            taken = iso_time(value.decode("ascii", "replace"))
+            if taken:
+                return taken
+    return None
+
+
+def png_time(path: Path) -> Optional[Tuple[str, str]]:
+    """capture_time for a PNG: from its Exif, or else its XMP. The chunks are stepped through, as either can come after the picture."""
+    from_xmp = None
+    try:
+        with open(path, "rb") as handle:
+            end, at = os.fstat(handle.fileno()).st_size, len(PNG)
+            while at + 12 <= end:
+                handle.seek(at)
+                size, kind = struct.unpack(">I4s", handle.read(8))
+                if at + 12 + size > end:  # cut off
+                    break
+                if kind == b"eXIf" and size <= READ_BYTES:
+                    taken = tiff_time(handle.read(size))
+                    if taken:
+                        return taken
+                elif kind == b"iTXt" and size <= READ_BYTES:
+                    keyword, _, rest = handle.read(size).partition(b"\0")
+                    if keyword == b"XML:com.adobe.xmp" and len(rest) > 2:
+                        text = rest[2:].split(b"\0", 2)[-1]  # after the language and the translated keyword
+                        from_xmp = from_xmp or xmp_time(zlib.decompress(text) if rest[0] else text)
+                at += size + 12
+    except (OSError, struct.error, zlib.error):
+        pass
+    return from_xmp
 
 
 def boxes(handle: BinaryIO, start: int, end: int) -> Iterator[Tuple[bytes, int, int]]:
@@ -116,10 +166,9 @@ def video_time(path: Path) -> Optional[Tuple[str, str]]:
             for kind, start, end in list(boxes(handle, *movie)) if movie else []:
                 handle.seek(start)
                 if kind == b"meta" and end - start <= READ_BYTES:
-                    found = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)T(\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|([+-]\d\d):?(\d\d))", creation_date(handle.read(end - start)))
-                    if found:
-                        year, month, day, clock, hours, minutes = found.groups()
-                        return f"{year}:{month}:{day} {clock}", f"{hours or '+00'}:{minutes or '00'}"
+                    written = iso_time(creation_date(handle.read(end - start)))
+                    if written:
+                        return written
                 elif kind == b"mvhd":
                     content = handle.read(12)
                     (header,) = struct.unpack_from(">Q" if content[:1] == b"\x01" else ">I", content, 4)
@@ -140,6 +189,11 @@ def capture_time(path: Path) -> Optional[Tuple[str, str]]:
             data = handle.read(READ_BYTES)
     except OSError:
         return None
+    return png_time(path) if data.startswith(PNG) else tiff_time(data)
+
+
+def tiff_time(data: bytes) -> Optional[Tuple[str, str]]:
+    """capture_time from the Exif block in data."""
     start = tiff_start(data)
     if start is None:
         return None
