@@ -55,7 +55,7 @@ def icloud(tmp_path, monkeypatch):
 
     ICloud.cloud_file = staticmethod(cloud_file)
     ICloud.original = staticmethod(original)
-    ICloud.log = staticmethod(lambda name: (root / f"{name}-2026-01-02.log").read_text())
+    ICloud.log = staticmethod(lambda name: (root / "logs" / f"{name}-2026-01-02.log").read_text())
     yield ICloud
     monkeypatch.undo()
     time.tzset()
