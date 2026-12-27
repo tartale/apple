@@ -62,12 +62,12 @@ def exclusive_lock(message: str) -> Iterator[None]:
 
 
 class Log:
-    """The day's log file, ICLOUD_ROOT/<name>-YYYY-MM-DD.log (the date of the run's start), shared by that day's runs."""
+    """The day's log file, ICLOUD_ROOT/logs/<name>-YYYY-MM-DD.log (the date of the run's start), shared by that day's runs."""
 
     def __init__(self, name: str) -> None:
-        root = Path(os.environ["ICLOUD_ROOT"])
-        root.mkdir(parents=True, exist_ok=True)
-        self.path = root / f"{name}-{today().isoformat()}.log"
+        folder = Path(os.environ["ICLOUD_ROOT"]) / "logs"
+        folder.mkdir(parents=True, exist_ok=True)
+        self.path = folder / f"{name}-{today().isoformat()}.log"
 
     def __call__(self, message: str) -> None:
         line = f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}"

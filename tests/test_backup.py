@@ -107,7 +107,7 @@ def test_the_days_runs_append_to_one_log_named_with_the_date(icloud):
     icloud.cloud_file("All Photos/a.jpg", 100, JUN_2020)
     backup()
     assert backup().exit_code == 0
-    assert [p.name for p in icloud.root.glob("backup*.log")] == ["backup-2026-01-02.log"]
+    assert [p.name for p in (icloud.root / "logs").glob("backup*.log")] == ["backup-2026-01-02.log"]
     assert icloud.log("backup").count("backup run started") == 2
 
 
@@ -172,7 +172,7 @@ def test_exits_2_with_an_install_command_when_rclone_is_missing(icloud, monkeypa
     assert result.exit_code == 2
     assert "Missing required programs: /nonexistent/rclone" in result.output
     assert "rclone" in result.output.split("Install", 1)[1]
-    assert not (icloud.root / "backup-2026-01-02.log").exists()
+    assert not (icloud.root / "logs" / "backup-2026-01-02.log").exists()
 
 
 @pytest.mark.parametrize("value", ["true", "TRUE", "1", "yes", "On"])
@@ -211,7 +211,7 @@ def test_a_listing_that_stalls_is_killed_and_tried_again(icloud, monkeypatch, qu
     monkeypatch.setenv("FAKE_HANG", "lsf")  # the first listing waits; the second one answers
     result = backup()
     assert result.exit_code == 0
-    log = next(icloud.root.glob("backup-*.log")).read_text()
+    log = next((icloud.root / "logs").glob("backup-*.log")).read_text()
     assert "listing the albums: no sign of life" in log and "killed (attempt 1 of 3); trying again" in log
     assert (icloud.account / "originals" / "Holiday" / "h.jpg").exists() and (icloud.account / "albums.csv").exists()
 
@@ -222,7 +222,7 @@ def test_a_listing_that_always_stalls_fails_the_run_after_three_attempts(icloud,
     monkeypatch.setenv("FAKE_HANG_TIMES", "9")
     result = backup()
     assert result.exit_code == 1
-    log = next(icloud.root.glob("backup-*.log")).read_text()
+    log = next((icloud.root / "logs").glob("backup-*.log")).read_text()
     assert "killed (attempt 3 of 3)" in log and "listing failed; album-only photos not copied" in log
     assert not (icloud.account / "originals" / "Holiday").exists()
 
@@ -232,13 +232,13 @@ def test_a_copy_that_stalls_is_killed_and_tried_again_too(icloud, monkeypatch, q
     monkeypatch.setenv("FAKE_HANG", "copy-all")
     assert backup().exit_code == 0
     assert (icloud.account / "originals" / "a.jpg").exists()
-    assert "copying All Photos: no sign of life" in next(icloud.root.glob("backup-*.log")).read_text()
+    assert "copying All Photos: no sign of life" in next((icloud.root / "logs").glob("backup-*.log")).read_text()
 
 
 def test_the_log_says_when_the_album_listing_starts(icloud):
     icloud.cloud_file("Holiday/h.jpg", 150, JUN_2020)
     backup()
-    assert "listing the albums (a large library can take several minutes without output)" in next(icloud.root.glob("backup-*.log")).read_text()
+    assert "listing the albums (a large library can take several minutes without output)" in next((icloud.root / "logs").glob("backup-*.log")).read_text()
 
 
 def test_the_stall_time_is_set_by_the_environment_and_a_bad_value_is_an_error(icloud, monkeypatch):

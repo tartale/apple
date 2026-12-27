@@ -917,10 +917,13 @@ def folder_listing(folders: List[Path], library: Optional[Path], since: Optional
                    name_filter: Optional[List[str]] = None, prefer: Prefer = Prefer.none) -> list:
     """The rows `import` reads for the photo and video files below the folders (each read again, not from the cache, with refresh, and together as one source), one for each photo, with the path of its file: all
     of them, or with a library only those the library lacks (judged as `copy` judges, by the match mode); of
-    files that are the same photo under the mode, one."""
+    files that are the same photo under the mode, one. The two files of a Live Photo are one row, the photo's, with both paths."""
+    # by its name without the ending too, so that the video of a Live Photo asked for as IMG_1.HEIC is read with it
+    names = [text for pattern in name_filter for text in (pattern, os.path.splitext(pattern)[0])] if name_filter else None
     try:
-        read = [folder_photos.folder_photos(folder, refresh=refresh, exif=match.date_source == "exif", dimensions=match.dimensions == "exact", name_filter=name_filter) for folder in folders]
-        data = [read[0] if len(read) == 1 else pp.merge_photos(read)] + ([pp.library_photos(library)] if library else [])
+        read = [folder_photos.folder_photos(folder, refresh=refresh, exif=match.date_source == "exif", dimensions=match.dimensions == "exact", name_filter=names) for folder in folders]
+        source, clips = folder_photos.with_live_photos(read[0] if len(read) == 1 else pp.merge_photos(read))
+        data = [source] + ([pp.library_photos(library)] if library else [])
     except pp.PowerPhotosError as error:
         fail(str(error))
     selected = selected_of(data, since, until, media, name_filter)
@@ -931,7 +934,7 @@ def folder_listing(folders: List[Path], library: Optional[Path], since: Optional
     return [
         {"name": row["name"], "date": row["date"], "hidden": False, "shared": False, "identifier": "", "source": "folder",
          "root": next((str(folder) for folder in folders if row["files"] and str(row["files"][0]).startswith(str(folder).rstrip("/") + "/")), str(folders[0])),
-         "library": "", "files": row["files"], "size": row["size"], "replaces": replaces.get((row["date"], row["name"], row["size"]))}
+         "library": "", "files": [path for still in row["files"] for path in (still, clips.get(still)) if path], "size": row["size"], "replaces": replaces.get((row["date"], row["name"], row["size"]))}
         for row in rows
     ]
 

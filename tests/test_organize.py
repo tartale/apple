@@ -102,7 +102,7 @@ def test_the_days_runs_append_to_one_log_named_with_the_date(icloud):
     (icloud.account / "originals").mkdir(parents=True)
     organize()
     assert organize().exit_code == 0
-    assert [p.name for p in icloud.root.glob("organize*.log")] == ["organize-2026-01-02.log"]
+    assert [p.name for p in (icloud.root / "logs").glob("organize*.log")] == ["organize-2026-01-02.log"]
     assert icloud.log("organize").count("link run started") == 2
 
 
