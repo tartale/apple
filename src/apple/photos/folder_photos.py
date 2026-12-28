@@ -62,7 +62,7 @@ def folder_photos(folder: Path, say: Optional[Callable[[str], None]] = None, ref
                   name_filter: Optional[List[str]] = None, exclude: Optional[Path] = None) -> pp.Photos:
     """The photos and videos below folder as a pp.Photos: all visible, none hidden, burst or shared, and with no original
     missing; `files` gives each one's paths (every copy, in order), which for a library are paths below it. say(text) is told
-    the notes of the walk. With refresh the cache is not used, and the result is saved. With exif a photo is dated by the capture
+    the notes of the walk. With refresh the cache is not used, and the result is saved. With exif a photo or video is dated by the capture
     time in its own metadata, as Photos dates it on import, when it has one (a file's capture time is cached with its modification time
     and size, so a file is opened again only when it changed). With dimensions each photo's pixel size is read from its header and
     kept, cached the same way, under `dims` in ids. With name_filter (patterns, see pp.named) only the files with a matching name are
@@ -76,7 +76,7 @@ def folder_photos(folder: Path, say: Optional[Callable[[str], None]] = None, ref
     listings, remember, counts = previous[0] if previous else {}, {}, {}
     exif_key = fingerprint("exif", str(real))
     prior = cache.get(exif_key) if exif else None
-    dates = prior[0] if prior else {}  # path -> [modification time, size, capture time, its offset], or just the first two when the file has none
+    dates = prior[0] if prior else {}  # path -> [modification time, size, capture time, its offset], with "" for the time when the file has none
     dims_key = fingerprint("dims", str(real))
     before = cache.get(dims_key) if dimensions else None
     sizes = before[0] if before else {}  # path -> [modification time, size, `<larger>x<smaller>`, or "" when it is not an image we can read]
@@ -98,12 +98,12 @@ def folder_photos(folder: Path, say: Optional[Callable[[str], None]] = None, ref
         if not pp.named(name_filter, entry.logical.name):
             continue
         when = datetime.fromtimestamp(int(entry.status.st_mtime), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        if exif and pp.media_of(entry.logical.name) == "photos":
+        if exif:
             stamp = [int(entry.status.st_mtime), entry.status.st_size]
             known = dates.get(str(entry.real))
-            taken = known[2:] if known and known[:2] == stamp else list(exif_module.capture_time(entry.real) or ())
+            taken = known[2:] if known and known[:2] == stamp and len(known) > 2 else list(exif_module.capture_time(entry.real) or ("",))
             new_dates[str(entry.real)] = stamp + taken
-            when = (exif_module.utc_of(*taken) if taken else None) or when
+            when = exif_module.utc_of(*taken) or when
         photo = (when, str(entry.status.st_size), entry.logical.name)
         if dimensions and pp.media_of(entry.logical.name) == "photos":
             stamp = [int(entry.status.st_mtime), entry.status.st_size]
