@@ -198,3 +198,40 @@ def test_device_import_says_which_libraries_are_missing(tmp_path):
     said = " ".join(result.output.split())
     assert "videos-2019: no such library" in said and "photos-2018" not in said and "== photos-2019" in said
 
+
+
+def test_the_scratch_folder_is_never_in_tmpdir_which_can_be_a_network_share(tmp_path, monkeypatch):
+    import tempfile
+    made, real = [], tempfile.TemporaryDirectory
+
+    def recorded(*args, **kwargs):
+        folder = real(*args, **kwargs)
+        made.append(Path(folder.name).parent)
+        return folder
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", recorded)
+    monkeypatch.setattr(device_module.pp, "SCRATCH_ROOT", tmp_path / "cache" / "scratch")
+    media = make_media(tmp_path / "Media")
+    backup = make_backup(tmp_path / "backup", media, {})
+    assert pull(tmp_path / "out", "--from-backup", backup, "--dry-run").exit_code == 0
+    assert made and set(made) == {tmp_path / "cache" / "scratch"}  # the device's database and the backup's Manifest.db
+
+
+def test_the_newest_photos_are_read_from_the_write_ahead_log_as_a_live_device_has_them(tmp_path):
+    media = make_media(tmp_path / "Media", ASSETS[:1])
+    db = sqlite3.connect(media / "PhotoData" / "Photos.sqlite")
+    db.execute("pragma journal_mode=wal")
+    db.execute("pragma wal_autocheckpoint=0")
+    db.execute("insert into ZASSET values (9, 'U9', 'DCIM/100APPLE', 'IMG_0009.JPG', ?, 0, 0)", (unix("2020-01-01 00:00:00") - APPLE_EPOCH,))
+    db.commit()
+    (media / "DCIM/100APPLE/IMG_0009.JPG").write_bytes(b"newest")
+    import shutil
+    for part in ("", "-wal", "-shm"):  # as the device has them, while Photos has it open
+        shutil.copy(media / "PhotoData" / f"Photos.sqlite{part}", tmp_path / f"copy{part}")
+    db.close()
+    for part in ("", "-wal", "-shm"):
+        shutil.copy(tmp_path / f"copy{part}", media / "PhotoData" / f"Photos.sqlite{part}")
+    assert (media / "PhotoData" / "Photos.sqlite-wal").stat().st_size > 0
+    result = pull(tmp_path / "out", "--from-folder", media)
+    assert result.exit_code == 0, result.output
+    assert tree(tmp_path / "out")["camera-roll/2020/IMG_0009.JPG"] == b"newest"

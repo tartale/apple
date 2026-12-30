@@ -57,6 +57,13 @@ class Item(NamedTuple):
     video: Optional[str] = None
 
 
+def local_scratch() -> tempfile.TemporaryDirectory:
+    """A scratch folder on the local disk, under ~/.cache/apple/scratch: never in TMPDIR, which may be on a network share, where
+    SQLite cannot open a database that has a write-ahead log."""
+    pp.SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(dir=pp.SCRATCH_ROOT)
+
+
 class Unavailable(Exception):
     """What a Source needs is not there (a device, a password): the message says how to put it right."""
 
@@ -130,9 +137,9 @@ class BackupSource(Source):
             except Exception as error:
                 raise Unavailable(f"{folder} is encrypted and could not be opened with the password given (a wrong password, most likely: {type(error).__name__} {error})".replace(" )", ")"))
         else:
-            with tempfile.TemporaryDirectory() as scratch:
+            with local_scratch() as scratch:
                 shutil.copy(folder / "Manifest.db", scratch)  # never opened where it is
-                rows = sqlite3.connect(Path(scratch) / "Manifest.db").execute("select fileID, domain, relativePath, file from Files where flags = 1").fetchall()
+                rows = pp.read_file(Path(scratch) / "Manifest.db", lambda db: db.execute("select fileID, domain, relativePath, file from Files where flags = 1").fetchall(), mode="rw")
             entries = []
             for name, domain, path, blob in rows:
                 details = plistlib.loads(blob)["$objects"][1]
@@ -249,15 +256,21 @@ def install_hint() -> str:
 
 def roll_items(database: Path, source: Source) -> Tuple[List[Item], Dict[str, int]]:
     """The camera roll's photos and videos from a copy of the device's Photos database, and how many were left out and why."""
-    db = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-    columns = {row[1] for row in db.execute("pragma table_info(ZASSET)")}
-    attributes = {row[1] for row in db.execute("pragma table_info(ZADDITIONALASSETATTRIBUTES)")}
-    original = "coalesce(x.ZORIGINALFILENAME, a.ZFILENAME)" if "ZORIGINALFILENAME" in attributes else "a.ZFILENAME"
-    subtype = "a.ZKINDSUBTYPE" if "ZKINDSUBTYPE" in columns else "0"
-    rows = db.execute(
-        f"select a.ZUUID, a.ZDIRECTORY, a.ZFILENAME, {original}, a.ZDATECREATED, {subtype}, a.ZTRASHEDSTATE "
-        "from ZASSET a left join ZADDITIONALASSETATTRIBUTES x on x.ZASSET = a.Z_PK"
-    ).fetchall()
+    def read(db: sqlite3.Connection) -> list:
+        columns = {row[1] for row in db.execute("pragma table_info(ZASSET)")}
+        attributes = {row[1] for row in db.execute("pragma table_info(ZADDITIONALASSETATTRIBUTES)")}
+        original = "coalesce(x.ZORIGINALFILENAME, a.ZFILENAME)" if "ZORIGINALFILENAME" in attributes else "a.ZFILENAME"
+        subtype = "a.ZKINDSUBTYPE" if "ZKINDSUBTYPE" in columns else "0"
+        return db.execute(
+            f"select a.ZUUID, a.ZDIRECTORY, a.ZFILENAME, {original}, a.ZDATECREATED, {subtype}, a.ZTRASHEDSTATE "
+            "from ZASSET a left join ZADDITIONALASSETATTRIBUTES x on x.ZASSET = a.Z_PK"
+        ).fetchall()
+
+    # a copy of the database, opened as one that can be written: its write-ahead log, where the newest changes are, is read only then
+    try:
+        rows = pp.read_file(database, read, mode="rw")
+    except sqlite3.Error as error:
+        raise Unavailable(f"The Photos database copied from the device cannot be read ({error})")
     items: List[Item] = []
     left: Dict[str, int] = {}
     listed: Dict[str, List[str]] = {}
@@ -480,7 +493,7 @@ def copy_from(source: Source, destination: Path, messages: bool, serial: Optiona
                     raise typer.Exit(1)
         else:
             raise typer.BadParameter("--messages needs a backup or the device: a Media folder has no Messages in it")
-    with tempfile.TemporaryDirectory() as scratch:
+    with local_scratch() as scratch:
         items = gather(source, received, Path(scratch), say)
     if received is not None and received is not source:  # the camera roll comes from the device; Messages from the backup made of it
         rolled = [item for item in items if item.kind == "camera-roll"]
