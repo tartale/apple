@@ -146,8 +146,8 @@ def test_what_is_not_there_says_how_to_put_it_right(tmp_path):
     assert folder.exit_code == 1 and "has no PhotoData/Photos.sqlite" in " ".join(folder.output.split())
     (tmp_path / "enc").mkdir()
     (tmp_path / "enc" / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": True}))
-    encrypted = pull(tmp_path / "out", "--from-backup", tmp_path / "enc")
-    assert encrypted.exit_code == 1 and "-m pip install 'pymobiledevice3>=11,<12' 'pyiosbackup>=0.2,<0.3'" in encrypted.output
+    encrypted = runner.invoke(app, ["photos", "device", "pull", str(tmp_path / "out"), "--from-backup", str(tmp_path / "enc")], env={device_module.PASSWORD_VARIABLE: "wrong"})
+    assert encrypted.exit_code == 1 and "is encrypted and could not be opened with the password given" in " ".join(encrypted.output.split())
     both = pull(tmp_path / "out", "--from-backup", tmp_path / "enc", "--from-folder", tmp_path)
     assert both.exit_code == 2
     messages = pull(tmp_path / "out", "--from-folder", make_media(tmp_path / "Media"), "--messages")
@@ -197,3 +197,4 @@ def test_device_import_says_which_libraries_are_missing(tmp_path):
     result = runner.invoke(app, ["photos", "device", "import", str(holder), "--split", "--work-dir", str(work), "--from-folder", str(media), "--dry-run", "--years", "2019"])
     said = " ".join(result.output.split())
     assert "videos-2019: no such library" in said and "photos-2018" not in said and "== photos-2019" in said
+

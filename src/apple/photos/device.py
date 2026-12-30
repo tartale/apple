@@ -42,7 +42,6 @@ DATABASE = "PhotoData/Photos.sqlite"
 ATTACHMENTS = "Library/SMS/Attachments/"
 MANIFEST = "pulled.csv"  # kind,key,source,target
 PASSWORD_VARIABLE = "APPLE_PHOTOS_BACKUP_PASSWORD"
-DEVICE_PACKAGES = "'pymobiledevice3>=11,<12' 'pyiosbackup>=0.2,<0.3'"
 CHUNK = 4 << 20
 
 
@@ -59,19 +58,7 @@ class Item(NamedTuple):
 
 
 class Unavailable(Exception):
-    """What a Source needs is not there (a package, a device, a password): the message says how to put it right."""
-
-
-def need_packages(what: str):
-    """Imports pymobiledevice3 or pyiosbackup, or raises Unavailable with the command that installs them into this venv."""
-    try:
-        if what == "pyiosbackup":
-            import pyiosbackup
-            return pyiosbackup
-        import pymobiledevice3
-        return pymobiledevice3
-    except ImportError:
-        raise Unavailable(f"{what} is not installed. Install it (and what the other device commands need) with:\n  {sys.executable} -m pip install {DEVICE_PACKAGES}")
+    """What a Source needs is not there (a device, a password): the message says how to put it right."""
 
 
 class Source:
@@ -135,7 +122,7 @@ class BackupSource(Source):
         self.folder, self.label, self.encrypted = folder, str(folder), bool(manifest.get("IsEncrypted"))
         self.files: Dict[Tuple[str, str], tuple] = {}  # (domain, path) -> (file id, size, when it was last changed)
         if self.encrypted:
-            pyiosbackup = need_packages("pyiosbackup")
+            import pyiosbackup
             password = password or os.environ.get(PASSWORD_VARIABLE) or ask()
             try:
                 self.backup = pyiosbackup.Backup.from_path(folder, password)
@@ -185,7 +172,6 @@ class DeviceSource(Source):
     plugged in, and is unlocked."""
 
     def __init__(self, serial: Optional[str] = None) -> None:
-        need_packages("pymobiledevice3")
         from pymobiledevice3.lockdown import create_using_usbmux
         from pymobiledevice3.services.afc import AfcService
         self.loop = asyncio.new_event_loop()
@@ -233,7 +219,6 @@ class DeviceSource(Source):
 
 def connected_devices() -> List[dict]:
     """The devices plugged in: serial, name, model and iOS version of each (what is known of one that does not trust this computer)."""
-    need_packages("pymobiledevice3")
     from pymobiledevice3 import usbmux
     from pymobiledevice3.lockdown import create_using_usbmux
 
@@ -407,7 +392,6 @@ def pull(source: Source, destination: Path, items: List[Item], dry: bool, say: C
 def make_backup(serial: Optional[str], folder: Path, say: Callable[[str], None]) -> Path:
     """Backs up what Messages received on the device into folder (a backup of only that: the device still reads everything for it,
     so this takes a while), and returns the backup's own folder. An encrypted backup needs its password."""
-    need_packages("pymobiledevice3")
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.services.mobilebackup2 import Mobilebackup2Service
 
