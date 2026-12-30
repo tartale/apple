@@ -1,0 +1,199 @@
+"""`device pull` and `device import`: a device's photos, read from its Photos database, from its Media folder or from a backup."""
+import calendar
+import csv
+import os
+import plistlib
+import sqlite3
+import time
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from apple.cli import app
+from apple.photos import device as device_module
+from apple.photos import recover_cache as cache_module
+from test_powerphotos import add_photos, mac, make_library, scratch_root  # noqa: F401
+
+runner = CliRunner()
+APPLE_EPOCH = 978307200
+
+
+def unix(text: str) -> int:
+    return calendar.timegm(time.strptime(text, "%Y-%m-%d %H:%M:%S"))
+
+
+@pytest.fixture(autouse=True)
+def private_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv(cache_module.FILE_VARIABLE, str(tmp_path / "cache" / "cache.sqlite"))
+    for name in ("APPLE_PHOTOS_DIFF_MODE", "DRY_RUN", device_module.PASSWORD_VARIABLE):
+        monkeypatch.delenv(name, raising=False)
+
+
+# uuid, folder, file on the device, original name, taken, Live Photo, in Recently Deleted, the file is there, its bytes
+ASSETS = [
+    ("U1", "DCIM/100APPLE", "IMG_0001.HEIC", "IMG_0001.HEIC", "2018-06-01 12:00:00", True, False, True, b"live photo"),
+    ("U2", "DCIM/100APPLE", "IMG_0002.JPG", "IMG_0002.JPG", "2018-06-02 12:00:00", False, True, True, b"deleted"),
+    ("U3", "PhotoData/CPLAssets/group7", "45AC4264-F03A.JPG", "IMG_0003.JPG", "2019-03-01 08:00:00", False, False, True, b"from icloud"),
+    ("U4", "PhotoData/CPLAssets/group8", "99EACDB5-B713.JPG", "IMG_0004.JPG", "2019-04-01 08:00:00", False, False, False, b""),
+    ("U5", "PhotoData/PhotoCloudSharingData/1/2/100CLOUD", "IMG_0005.JPG", "IMG_0005.JPG", "2019-05-01 08:00:00", False, False, True, b"shared album"),
+    ("U6", "DCIM/101APPLE", "IMG_0006.MOV", "IMG_0006.MOV", "2019-06-01 08:00:00", False, False, True, b"a video"),
+    ("U7", "DCIM/101APPLE", "IMG_0003.JPG", "IMG_0003.JPG", "2019-07-01 08:00:00", False, False, True, b"same name"),
+]
+
+
+def make_media(root: Path, assets=ASSETS) -> Path:
+    """A device's Media folder: the files, and a Photos database that lists them as a device's does."""
+    (root / "PhotoData").mkdir(parents=True)
+    db = sqlite3.connect(root / "PhotoData" / "Photos.sqlite")
+    db.execute("create table ZASSET (Z_PK integer primary key, ZUUID text, ZDIRECTORY text, ZFILENAME text, ZDATECREATED real, ZKINDSUBTYPE integer, ZTRASHEDSTATE integer)")
+    db.execute("create table ZADDITIONALASSETATTRIBUTES (Z_PK integer primary key, ZASSET integer, ZORIGINALFILENAME text)")
+    for number, (uuid, folder, stored, name, taken, live, trashed, there, content) in enumerate(assets, 1):
+        db.execute("insert into ZASSET values (?, ?, ?, ?, ?, ?, ?)", (number, uuid, folder, stored, unix(taken) - APPLE_EPOCH + 0.75, 2 if live else 0, int(trashed)))
+        db.execute("insert into ZADDITIONALASSETATTRIBUTES values (?, ?, ?)", (number, number, name))
+        if there:
+            path = root / folder / stored
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            os.utime(path, (unix("2026-12-03 09:00:00"),) * 2)  # the day it was copied, not taken
+            if live:
+                (root / folder / (os.path.splitext(stored)[0] + ".MOV")).write_bytes(b"its video")
+    db.commit()
+    db.close()
+    return root
+
+
+def make_backup(folder: Path, media: Path, attachments: dict) -> Path:
+    """An unencrypted backup in Apple's layout: Manifest.plist, Manifest.db, and each file under <id[:2]>/<id>."""
+    folder.mkdir(parents=True)
+    (folder / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": False}))
+    db = sqlite3.connect(folder / "Manifest.db")
+    db.execute("create table Files (fileID text primary key, domain text, relativePath text, flags integer, file blob)")
+
+    def add(domain: str, path: str, content: bytes, when: float) -> None:
+        name = f"{abs(hash((domain, path))):040x}"[:40]
+        (folder / name[:2]).mkdir(exist_ok=True)
+        (folder / name[:2] / name).write_bytes(content)
+        details = plistlib.dumps({"$objects": ["$null", {"Size": len(content), "LastModified": int(when)}]}, fmt=plistlib.FMT_BINARY)
+        db.execute("insert into Files values (?, ?, ?, 1, ?)", (name, domain, path, details))
+
+    for path in media.rglob("*"):
+        if path.is_file():
+            add("CameraRollDomain", "Media/" + path.relative_to(media).as_posix(), path.read_bytes(), path.stat().st_mtime)
+    for path, (content, when) in attachments.items():
+        add("MediaDomain", device_module.ATTACHMENTS + path, content, unix(when))
+    add("HomeDomain", "Library/Preferences/x.plist", b"not a photo", 0)
+    db.commit()
+    db.close()
+    return folder
+
+
+def pull(*args):
+    return runner.invoke(app, ["photos", "device", "pull", *map(str, args)])
+
+
+def tree(folder: Path) -> dict:
+    return {path.relative_to(folder).as_posix(): path.read_bytes() for path in sorted(folder.rglob("*")) if path.is_file() and path.name != device_module.MANIFEST}
+
+
+def test_the_camera_roll_is_copied_with_original_names_and_dates_and_live_photos_whole(tmp_path):
+    media = make_media(tmp_path / "Media")
+    result = pull(tmp_path / "out", "--from-folder", media)
+    assert result.exit_code == 0, result.output
+    assert tree(tmp_path / "out") == {
+        "camera-roll/2018/IMG_0001.HEIC": b"live photo", "camera-roll/2018/IMG_0001.MOV": b"its video",
+        "camera-roll/2019/IMG_0003.JPG": b"from icloud",  # its id-named file gets its own name back
+        "camera-roll/2019/IMG_0003-2.JPG": b"same name",  # a name another photo of the year has
+        "camera-roll/2019/IMG_0006.MOV": b"a video",
+    }
+    assert int(os.stat(tmp_path / "out/camera-roll/2018/IMG_0001.MOV").st_mtime) == unix("2018-06-01 12:00:00")  # when it was taken
+    said = " ".join(result.output.split())
+    assert "4 photos and videos in the camera roll (1 Live Photos); 1 in Recently Deleted; 1 not the device's own" in said
+    assert "1 only in iCloud" in said and "Copied 5 files" in said
+
+
+def test_a_rerun_copies_only_what_is_new_and_keeps_the_names_it_gave(tmp_path):
+    media = make_media(tmp_path / "Media")
+    assert pull(tmp_path / "out", "--from-folder", media).exit_code == 0
+    (tmp_path / "out/camera-roll/2019/IMG_0006.MOV").write_bytes(b"cut")  # a copy that was not finished
+    again = pull(tmp_path / "out", "--from-folder", media)
+    assert again.exit_code == 0 and "Copied 1 files" in again.output and "4 were there already" in again.output
+    assert (tmp_path / "out/camera-roll/2019/IMG_0006.MOV").read_bytes() == b"a video"
+    assert tree(tmp_path / "out")["camera-roll/2019/IMG_0003-2.JPG"] == b"same name"
+    rows = list(csv.DictReader(open(tmp_path / "out" / device_module.MANIFEST)))
+    assert len(rows) == 5 and {row["key"] for row in rows} == {"U1", "U1#video", "U3", "U6", "U7"}
+
+
+def test_a_dry_run_copies_nothing(tmp_path):
+    result = pull(tmp_path / "out", "--from-folder", make_media(tmp_path / "Media"), "--dry-run")
+    assert result.exit_code == 0 and "Would copy 5 files" in result.output and not (tmp_path / "out").exists()
+
+
+def test_a_backup_gives_the_camera_roll_and_what_messages_received(tmp_path):
+    media = make_media(tmp_path / "Media")
+    backup = make_backup(tmp_path / "backup", media, {"3e/14/X/birthday.jpeg": (b"a card", "2024-06-23 01:44:59"), "3e/14/Y/notes.txt": (b"text", "2024-06-23 01:44:59")})
+    result = pull(tmp_path / "out", "--from-backup", backup, "--messages")
+    assert result.exit_code == 0, result.output
+    got = tree(tmp_path / "out")
+    assert got["messages/2024/birthday.jpeg"] == b"a card" and "camera-roll/2019/IMG_0003.JPG" in got and len(got) == 6
+    assert int(os.stat(tmp_path / "out/messages/2024/birthday.jpeg").st_mtime) == unix("2024-06-23 01:44:59")
+    without = pull(tmp_path / "plain", "--from-backup", backup)
+    assert without.exit_code == 0 and not (tmp_path / "plain" / "messages").exists()
+
+
+def test_what_is_not_there_says_how_to_put_it_right(tmp_path):
+    folder = pull(tmp_path / "out", "--from-folder", tmp_path)
+    assert folder.exit_code == 1 and "has no PhotoData/Photos.sqlite" in " ".join(folder.output.split())
+    (tmp_path / "enc").mkdir()
+    (tmp_path / "enc" / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": True}))
+    encrypted = pull(tmp_path / "out", "--from-backup", tmp_path / "enc")
+    assert encrypted.exit_code == 1 and "-m pip install 'pymobiledevice3>=11,<12' 'pyiosbackup>=0.2,<0.3'" in encrypted.output
+    both = pull(tmp_path / "out", "--from-backup", tmp_path / "enc", "--from-folder", tmp_path)
+    assert both.exit_code == 2
+    messages = pull(tmp_path / "out", "--from-folder", make_media(tmp_path / "Media"), "--messages")
+    assert messages.exit_code == 2 and "a Media folder has no Messages" in " ".join(messages.output.replace("│", " ").split())
+
+
+def test_a_copy_that_comes_out_short_is_an_error_and_left_for_the_next_run(tmp_path, monkeypatch):
+    media = make_media(tmp_path / "Media")
+    real = device_module.FolderSource.copy
+
+    def short(self, path, target):
+        real(self, path, target)
+        if path.endswith("IMG_0006.MOV"):
+            target.write_bytes(b"a vid")
+
+    monkeypatch.setattr(device_module.FolderSource, "copy", short)
+    result = pull(tmp_path / "out", "--from-folder", media)
+    assert result.exit_code == 1 and "IMG_0006.MOV: the copy has 5 bytes, the source 7" in result.output
+    assert not list((tmp_path / "out").rglob("*.part")) and not (tmp_path / "out/camera-roll/2019/IMG_0006.MOV").exists()
+
+
+def test_device_import_with_split_sends_each_year_and_kind_to_its_library(tmp_path):
+    holder = tmp_path / "libraries"
+    holder.mkdir()
+    for name in ("photos-2018", "photos-2019", "videos-2019"):
+        add_photos(make_library(holder, name, 19607), [])
+    media = make_media(tmp_path / "Media")
+    work = tmp_path / "work"
+    assert runner.invoke(app, ["photos", "device", "pull", str(work / "media"), "--from-folder", str(media)]).exit_code == 0
+    result = runner.invoke(app, ["photos", "device", "import", str(holder), "--split", "--work-dir", str(work), "--from-folder", str(media), "--dry-run"])
+    said = " ".join(result.output.split())
+    assert result.exit_code == 0, result.output
+    assert "no such library" not in said  # the 2018 Live Photo's video goes with its photo: no library for videos of 2018 is needed
+    shown = [part.split(" Reading")[0] for part in said.split("== ")[1:]]
+    assert shown == ["photos-2018", "photos-2019", "videos-2019"]
+    assert "IMG_0001.HEIC" in said.split("== photos-2018")[1].split("== ")[0] and "IMG_0006.MOV" in said.split("== videos-2019")[1]
+    assert "Imported 0 of 2 missing files; 0 errors, 2 skipped [dry run]" in said.split("== photos-2019")[1].split("== ")[0]
+
+
+def test_device_import_says_which_libraries_are_missing(tmp_path):
+    holder = tmp_path / "libraries"
+    holder.mkdir()
+    add_photos(make_library(holder, "photos-2019", 19607), [])
+    media = make_media(tmp_path / "Media")
+    work = tmp_path / "work"
+    runner.invoke(app, ["photos", "device", "pull", str(work / "media"), "--from-folder", str(media)])
+    result = runner.invoke(app, ["photos", "device", "import", str(holder), "--split", "--work-dir", str(work), "--from-folder", str(media), "--dry-run", "--years", "2019"])
+    said = " ".join(result.output.split())
+    assert "videos-2019: no such library" in said and "photos-2018" not in said and "== photos-2019" in said

@@ -1,0 +1,611 @@
+"""`./apple photos device`: copy the photos and videos of an iPhone or iPad into a folder, with their names and dates, to stage and
+import from there (`device import` does all of it).
+
+What a device holds is read from its own Photos database (PhotoData/Photos.sqlite): the photos of the camera roll (DCIM) and those
+iCloud keeps there (PhotoData/CPLAssets, stored under an id, which gets its original name back), each dated by when it was taken,
+with the video of a Live Photo beside its photo. Recently Deleted is left out, and so is a photo whose original is only in iCloud
+(the device keeps a small copy). The files are reached one of three ways, a Source:
+
+- the device, over USB (pymobiledevice3's AFC, which sees /var/mobile/Media);
+- a backup of it (a folder with Manifest.db; an encrypted one is read with pyiosbackup and its password), which also holds what
+  Messages received (Library/SMS/Attachments), dated by the backup;
+- a folder holding the device's Media folder as a backup extraction left it (<backup>.unback/CameraRollDomain/Media).
+
+A file goes to DEST/camera-roll/<year>/<name> or DEST/messages/<year>/<name>, its modification time set to when it was taken (or,
+for Messages, received), so a folder read by its files' times dates it right. DEST/pulled.csv says where each came from: a run
+goes on from what an earlier one copied, and a name two photos share stays with the one it was given (the other gets -2, and so
+does its Live Photo video).
+"""
+import asyncio
+import csv
+import os
+import plistlib
+import posixpath
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
+
+import typer
+
+from apple.photos import powerphotos as pp
+from apple.photos.progress import Progress, duration
+
+APPLE_EPOCH = 978307200  # 2001-01-01, which the Photos database counts its seconds from
+MEDIA = pp.EXTENSIONS["photos"] + pp.EXTENSIONS["videos"] + (".heif", ".webp", ".mp4")
+ROLL_FOLDERS = ("DCIM/", "PhotoData/CPLAssets/")  # where a device keeps its own photos; the rest (shared albums, ...) are not its
+DATABASE = "PhotoData/Photos.sqlite"
+ATTACHMENTS = "Library/SMS/Attachments/"
+MANIFEST = "pulled.csv"  # kind,key,source,target
+PASSWORD_VARIABLE = "APPLE_PHOTOS_BACKUP_PASSWORD"
+DEVICE_PACKAGES = "'pymobiledevice3>=11,<12' 'pyiosbackup>=0.2,<0.3'"
+CHUNK = 4 << 20
+
+
+class Item(NamedTuple):
+    """A file to copy: kind (camera-roll or messages), key (what stays the same from run to run: the photo's id, or the backup's
+    path), path (where the source has it), name (what to call it), taken (unix seconds, UTC; None to keep the file's own time),
+    and video (the path of a Live Photo's video, or None)."""
+    kind: str
+    key: str
+    path: str
+    name: str
+    taken: Optional[float]
+    video: Optional[str] = None
+
+
+class Unavailable(Exception):
+    """What a Source needs is not there (a package, a device, a password): the message says how to put it right."""
+
+
+def need_packages(what: str):
+    """Imports pymobiledevice3 or pyiosbackup, or raises Unavailable with the command that installs them into this venv."""
+    try:
+        if what == "pyiosbackup":
+            import pyiosbackup
+            return pyiosbackup
+        import pymobiledevice3
+        return pymobiledevice3
+    except ImportError:
+        raise Unavailable(f"{what} is not installed. Install it (and what the other device commands need) with:\n  {sys.executable} -m pip install {DEVICE_PACKAGES}")
+
+
+class Source:
+    """Where the files are. Paths are relative to the device's Media folder (DCIM/100APPLE/IMG_0001.HEIC)."""
+    label = ""
+
+    def size(self, path: str) -> Optional[int]:
+        """The file's size, or None when it is not there."""
+        raise NotImplementedError
+
+    def copy(self, path: str, target: Path) -> None:
+        """Writes the file to target."""
+        raise NotImplementedError
+
+    def names(self, folder: str) -> List[str]:
+        """The names of the files in a folder (empty when it is not there)."""
+        raise NotImplementedError
+
+    def attachments(self) -> Iterator[Tuple[str, Optional[float]]]:
+        """(path, when it was received) of each photo and video Messages has: only a backup has them."""
+        return iter(())
+
+    def close(self) -> None:
+        pass
+
+
+class FolderSource(Source):
+    """The Media folder of a device, as a backup extraction left it."""
+
+    def __init__(self, root: Path) -> None:
+        if not (root / DATABASE).exists():
+            raise Unavailable(f"{root} has no {DATABASE}: give the Media folder of the device (<backup>.unback/CameraRollDomain/Media)")
+        self.root, self.label = root, str(root)
+
+    def size(self, path: str) -> Optional[int]:
+        try:
+            return (self.root / path).stat().st_size
+        except OSError:
+            return None
+
+    def copy(self, path: str, target: Path) -> None:
+        shutil.copyfile(self.root / path, target)
+
+    def names(self, folder: str) -> List[str]:
+        try:
+            return os.listdir(self.root / folder)
+        except OSError:
+            return []
+
+
+class BackupSource(Source):
+    """A backup of a device (the folder with Manifest.plist and Manifest.db). The camera roll is CameraRollDomain's Media/, what
+    Messages received is MediaDomain's Library/SMS/Attachments/. An encrypted backup needs its password, from
+    APPLE_PHOTOS_BACKUP_PASSWORD or asked for."""
+
+    def __init__(self, folder: Path, password: Optional[str] = None, ask: Callable[[], str] = lambda: "") -> None:
+        try:
+            manifest = plistlib.loads((folder / "Manifest.plist").read_bytes())
+        except (OSError, plistlib.InvalidFileException):
+            raise Unavailable(f"{folder} is not a backup of a device (it has no readable Manifest.plist)")
+        self.folder, self.label, self.encrypted = folder, str(folder), bool(manifest.get("IsEncrypted"))
+        self.files: Dict[Tuple[str, str], tuple] = {}  # (domain, path) -> (file id, size, when it was last changed)
+        if self.encrypted:
+            pyiosbackup = need_packages("pyiosbackup")
+            password = password or os.environ.get(PASSWORD_VARIABLE) or ask()
+            try:
+                self.backup = pyiosbackup.Backup.from_path(folder, password)
+                entries = [(e.file_id, e.domain, e.relative_path, e.size, e.last_modified.timestamp() if e.last_modified else None) for e in self.backup.iter_files()]
+            except Exception as error:
+                raise Unavailable(f"{folder} is encrypted and could not be opened with the password given (a wrong password, most likely: {type(error).__name__} {error})".replace(" )", ")"))
+        else:
+            with tempfile.TemporaryDirectory() as scratch:
+                shutil.copy(folder / "Manifest.db", scratch)  # never opened where it is
+                rows = sqlite3.connect(Path(scratch) / "Manifest.db").execute("select fileID, domain, relativePath, file from Files where flags = 1").fetchall()
+            entries = []
+            for name, domain, path, blob in rows:
+                details = plistlib.loads(blob)["$objects"][1]
+                entries.append((name, domain, path, details.get("Size"), details.get("LastModified")))
+        for name, domain, path, size, when in entries:
+            self.files[(domain, path)] = (name, size, when)
+        self.folders: Dict[str, List[str]] = {}
+        for domain, path in self.files:
+            if domain == "CameraRollDomain" and path.startswith("Media/"):
+                self.folders.setdefault(posixpath.dirname(path[len("Media/"):]), []).append(posixpath.basename(path))
+
+    def where(self, domain: str, path: str) -> Optional[tuple]:
+        return self.files.get((domain, path))
+
+    def size(self, path: str) -> Optional[int]:
+        found = self.where("CameraRollDomain", "Media/" + path)
+        return None if found is None else found[1]
+
+    def copy(self, path: str, target: Path, domain: str = "CameraRollDomain") -> None:
+        name = self.where(domain, path if domain != "CameraRollDomain" else "Media/" + path)[0]
+        if self.encrypted:
+            target.write_bytes(self.backup.get_entry_by_id(name).read_bytes())
+        else:
+            shutil.copyfile(self.folder / name[:2] / name, target)
+
+    def names(self, folder: str) -> List[str]:
+        return self.folders.get(folder.rstrip("/"), [])
+
+    def attachments(self) -> Iterator[Tuple[str, Optional[float]]]:
+        for (domain, path), (_, _, when) in sorted(self.files.items()):
+            if domain == "MediaDomain" and path.startswith(ATTACHMENTS) and path.lower().endswith(MEDIA):
+                yield path, when
+
+
+class DeviceSource(Source):
+    """A device on USB, read through AFC (its /var/mobile/Media). The device must trust this computer: it asks when it is first
+    plugged in, and is unlocked."""
+
+    def __init__(self, serial: Optional[str] = None) -> None:
+        need_packages("pymobiledevice3")
+        from pymobiledevice3.lockdown import create_using_usbmux
+        from pymobiledevice3.services.afc import AfcService
+        self.loop = asyncio.new_event_loop()
+        try:
+            self.lockdown = self.run(create_using_usbmux(serial=serial))
+            self.afc = self.run(AfcService(self.lockdown).__aenter__())
+        except Exception as error:
+            self.loop.close()
+            raise Unavailable(f"No device to read ({type(error).__name__}: {error}). Plug it in, unlock it, and tap Trust when it asks.")
+        self.label = f"{self.lockdown.display_name or 'the device'} ({self.lockdown.product_type}, iOS {self.lockdown.product_version})"
+
+    def run(self, step):
+        return self.loop.run_until_complete(step)
+
+    def size(self, path: str) -> Optional[int]:
+        try:
+            return self.run(self.afc.stat(path))["st_size"]
+        except Exception:
+            return None
+
+    def copy(self, path: str, target: Path) -> None:
+        handle = self.run(self.afc.fopen(path))
+        try:
+            with open(target, "wb") as out:
+                while True:
+                    block = self.run(self.afc.fread(handle, CHUNK))
+                    if not block:
+                        break
+                    out.write(block)
+        finally:
+            self.run(self.afc.fclose(handle))
+
+    def names(self, folder: str) -> List[str]:
+        try:
+            return self.run(self.afc.listdir(folder))
+        except Exception:
+            return []
+
+    def close(self) -> None:
+        try:
+            self.run(self.afc.__aexit__(None, None, None))
+        finally:
+            self.loop.close()
+
+
+def connected_devices() -> List[dict]:
+    """The devices plugged in: serial, name, model and iOS version of each (what is known of one that does not trust this computer)."""
+    need_packages("pymobiledevice3")
+    from pymobiledevice3 import usbmux
+    from pymobiledevice3.lockdown import create_using_usbmux
+
+    async def gather() -> List[dict]:
+        found = []
+        for device in await usbmux.list_devices():
+            if not device.is_usb:
+                continue
+            row = {"serial": device.serial, "name": "", "model": "", "ios": ""}
+            try:
+                lockdown = await create_using_usbmux(serial=device.serial, autopair=False)
+                row.update(name=lockdown.display_name or "", model=lockdown.product_type, ios=lockdown.product_version)
+            except Exception as error:
+                row["name"] = f"(not trusted yet: {type(error).__name__})"
+            found.append(row)
+        return found
+
+    try:
+        return asyncio.run(gather())
+    except Exception as error:
+        raise Unavailable(f"Devices cannot be listed ({type(error).__name__}: {error}). macOS always runs the service that sees them (usbmuxd); on Linux install it: {install_hint()}")
+
+
+def install_hint() -> str:
+    from apple.doctor import install_command
+    return install_command({manager: "usbmuxd" for manager in ("apt-get", "dnf", "apk")}) or "install usbmuxd with the package manager"
+
+
+def roll_items(database: Path, source: Source) -> Tuple[List[Item], Dict[str, int]]:
+    """The camera roll's photos and videos from a copy of the device's Photos database, and how many were left out and why."""
+    db = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    columns = {row[1] for row in db.execute("pragma table_info(ZASSET)")}
+    attributes = {row[1] for row in db.execute("pragma table_info(ZADDITIONALASSETATTRIBUTES)")}
+    original = "coalesce(x.ZORIGINALFILENAME, a.ZFILENAME)" if "ZORIGINALFILENAME" in attributes else "a.ZFILENAME"
+    subtype = "a.ZKINDSUBTYPE" if "ZKINDSUBTYPE" in columns else "0"
+    rows = db.execute(
+        f"select a.ZUUID, a.ZDIRECTORY, a.ZFILENAME, {original}, a.ZDATECREATED, {subtype}, a.ZTRASHEDSTATE "
+        "from ZASSET a left join ZADDITIONALASSETATTRIBUTES x on x.ZASSET = a.Z_PK"
+    ).fetchall()
+    items: List[Item] = []
+    left: Dict[str, int] = {}
+    listed: Dict[str, List[str]] = {}
+    for uuid, folder, stored, name, created, kind, trashed in rows:
+        if not (folder and stored):
+            continue
+        if not folder.endswith("/"):
+            folder += "/"
+        if not folder.startswith(ROLL_FOLDERS):
+            left["not the device's own (a shared album, Shared with You)"] = left.get("not the device's own (a shared album, Shared with You)", 0) + 1
+            continue
+        if trashed:
+            left["in Recently Deleted"] = left.get("in Recently Deleted", 0) + 1
+            continue
+        if folder not in listed:
+            listed[folder] = source.names(folder)
+        here = {entry.lower(): entry for entry in listed[folder]}
+        if stored.lower() not in here:
+            left["only in iCloud (the device keeps a small copy)"] = left.get("only in iCloud (the device keeps a small copy)", 0) + 1
+            continue
+        video = None
+        if kind == 2:  # a Live Photo: its video is beside it, with the same name
+            stem = os.path.splitext(stored)[0].lower()
+            video = next((folder + here[stem + ending] for ending in (".mov", ".mp4") if stem + ending in here), None)
+        taken = created + APPLE_EPOCH if created is not None else None
+        items.append(Item("camera-roll", uuid, folder + here[stored.lower()], name or stored, taken, video))
+    return items, left
+
+
+def message_items(source: Source) -> List[Item]:
+    return [Item("messages", path, path, posixpath.basename(path), when) for path, when in source.attachments()]
+
+
+def read_database(source: Source, scratch: Path) -> Path:
+    """Copies the device's Photos database (and its write-ahead log, where the newest changes are) into scratch."""
+    for part in ("", "-wal", "-shm"):
+        if source.size(DATABASE + part) is not None:
+            source.copy(DATABASE + part, scratch / ("Photos.sqlite" + part))
+    if not (scratch / "Photos.sqlite").exists():
+        raise Unavailable(f"{source.label} does not let its Photos database be read, so what is on it cannot be told apart")
+    return scratch / "Photos.sqlite"
+
+
+class Pulled(NamedTuple):
+    copied: int
+    present: int
+    failed: List[str]
+    size: int
+
+
+def pull(source: Source, destination: Path, items: List[Item], dry: bool, say: Callable[[str], None]) -> Pulled:
+    """Copies the items into destination (see the module), each with its Live Photo video; one already there with its size is left."""
+    manifest = destination / MANIFEST
+    known: Dict[Tuple[str, str], str] = {}  # (kind, key) -> the target it was given
+    if manifest.exists():
+        with open(manifest, newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                known[(row["kind"], row["key"])] = row["target"]
+    taken_names = {target.lower() for target in known.values()}
+    progress, started = Progress(), time.monotonic()
+    copied = present = moved = 0
+    failed: List[str] = []
+    writer = None
+    handle = None
+    if not dry:
+        destination.mkdir(parents=True, exist_ok=True)
+        fresh = not manifest.exists()
+        handle = open(manifest, "a", newline="", encoding="utf-8")
+        writer = csv.writer(handle)
+        if fresh:
+            writer.writerow(["kind", "key", "source", "target"])
+    try:
+        for number, item in enumerate(items, 1):
+            progress.update(f"Copying {number:,}/{len(items):,} ({copied:,} copied, {moved / 1e9:.1f} GB)", always=True, detail=item.path)
+            parts = [(item.path, item.name)] + ([(item.video, os.path.splitext(item.name)[0] + os.path.splitext(item.video)[1])] if item.video else [])
+            year = time.strftime("%Y", time.gmtime(item.taken)) if item.taken else "undated"
+            targets = []
+            for at, (path, name) in enumerate(parts):
+                key = (item.kind, item.key + ("" if at == 0 else "#video"))
+                if key in known:
+                    targets.append(known[key])
+                    continue
+                stem, ending = os.path.splitext(name)
+                suffix = ""
+                if at == 1 and targets:  # the video goes with its photo's name
+                    stem, suffix = os.path.splitext(posixpath.basename(targets[0]))[0], ""
+                count = 1
+                while f"{item.kind}/{year}/{stem}{suffix}{ending}".lower() in taken_names:
+                    count += 1
+                    suffix = f"-{count}"
+                target = f"{item.kind}/{year}/{stem}{suffix}{ending}"
+                taken_names.add(target.lower())
+                known[key] = target
+                targets.append(target)
+                if writer:
+                    writer.writerow([key[0], key[1], path, target])
+            for (path, _), target in zip(parts, targets):
+                expected = written = None
+                try:
+                    expected = source.size(path) if item.kind == "camera-roll" else source.where("MediaDomain", path)[1]
+                    out = destination / target
+                    if out.exists() and expected is not None and out.stat().st_size == expected:
+                        present += 1
+                    else:
+                        if not dry:
+                            out.parent.mkdir(parents=True, exist_ok=True)
+                            part = out.with_name(out.name + ".part")
+                            if item.kind == "camera-roll":
+                                source.copy(path, part)
+                            else:
+                                source.copy(path, part, domain="MediaDomain")
+                            written = part.stat().st_size
+                            if expected is not None and written != expected:
+                                part.unlink()
+                                raise OSError(f"the copy has {written:,} bytes, the source {expected:,}")
+                            os.replace(part, out)
+                        copied += 1
+                        moved += expected or written or 0
+                    if not dry and item.taken:
+                        os.utime(out, (item.taken, item.taken))
+                except Exception as error:
+                    failed.append(f"{path}: {error}")
+            if handle and number % 50 == 0:
+                handle.flush()
+    finally:
+        if handle:
+            handle.close()
+    say(f"{'Would copy' if dry else 'Copied'} {copied:,} files ({moved / 1e9:.1f} GB) to {destination}" + (f"; {present:,} were there already" if present else "") + f" ({duration(time.monotonic() - started)})")
+    return Pulled(copied, present, failed, moved)
+
+
+def make_backup(serial: Optional[str], folder: Path, say: Callable[[str], None]) -> Path:
+    """Backs up what Messages received on the device into folder (a backup of only that: the device still reads everything for it,
+    so this takes a while), and returns the backup's own folder. An encrypted backup needs its password."""
+    need_packages("pymobiledevice3")
+    from pymobiledevice3.lockdown import create_using_usbmux
+    from pymobiledevice3.services.mobilebackup2 import Mobilebackup2Service
+
+    def wanted(file) -> bool:
+        return any(ATTACHMENTS in (text or "") for text in (file.device_name, file.file_name, file.relative_path))
+
+    async def run() -> str:
+        lockdown = await create_using_usbmux(serial=serial)
+        service = Mobilebackup2Service(lockdown)
+        password = os.environ.get(PASSWORD_VARIABLE, "") if await service.get_will_encrypt() else ""
+        await service.backup(full=True, backup_directory=folder, filter_callback=wanted, password=password, progress_callback=lambda done: progress.update(f"Backing up what Messages received: {done:.0f}%"))
+        return lockdown.udid
+
+    folder.mkdir(parents=True, exist_ok=True)
+    progress = Progress()
+    say("Backing up what Messages received (the device goes through all of its backup to find it, so this takes a while) ...")
+    return folder / asyncio.run(run())
+
+
+def open_source(from_backup: Optional[Path], from_folder: Optional[Path], serial: Optional[str]) -> Source:
+    if from_backup and from_folder:
+        raise typer.BadParameter("--from-backup and --from-folder are two places to copy from: give one")
+    try:
+        if from_backup:
+            return BackupSource(from_backup.expanduser(), ask=lambda: typer.prompt(f"Password of the encrypted backup (or set {PASSWORD_VARIABLE})", hide_input=True))
+        if from_folder:
+            return FolderSource(from_folder.expanduser())
+        return DeviceSource(serial)
+    except Unavailable as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1)
+
+
+def gather(source: Source, messages: Optional[Source], scratch: Path, say: Callable[[str], None]) -> List[Item]:
+    """What to copy: the camera roll (from the device's Photos database) and, with messages, what Messages received."""
+    try:
+        items, left = roll_items(read_database(source, scratch), source)
+    except Unavailable as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1)
+    lives = sum(1 for item in items if item.video)
+    say(f"{source.label}: {len(items):,} photos and videos in the camera roll ({lives:,} Live Photos)" + "".join(f"; {n:,} {why}" for why, n in sorted(left.items())))
+    if messages is not None:
+        received = message_items(messages)
+        say(f"{len(received):,} photos and videos received in Messages")
+        items += received
+    return items
+
+
+SourceOptions = dict(
+    from_backup=typer.Option(None, "--from-backup", help="Copy from a backup of the device (the folder with Manifest.plist) instead of the device itself. An encrypted backup needs its password: APPLE_PHOTOS_BACKUP_PASSWORD, or it is asked for."),
+    from_folder=typer.Option(None, "--from-folder", help="Copy from the device's Media folder as a backup extraction left it (<backup>.unback/CameraRollDomain/Media) instead of the device itself."),
+    serial=typer.Option(None, "--serial", help="Which device, when more than one is plugged in (`device list` shows their serials)."),
+    messages=typer.Option(False, "--messages", help="Also copy the photos and videos Messages received. They are only in a backup: with a device one is made of them first, which takes a while; with --from-backup they are read from it."),
+)
+
+
+def list_command() -> None:
+    """List the iPhones and iPads plugged in over USB: serial, name, model and iOS version."""
+    try:
+        found = connected_devices()
+    except Unavailable as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1)
+    if not found:
+        typer.echo("No device is plugged in over USB.", err=True)
+        raise typer.Exit(1)
+    for row in found:
+        typer.echo("\t".join((row["serial"], row["name"], row["model"], row["ios"])))
+
+
+def copy_from(source: Source, destination: Path, messages: bool, serial: Optional[str], dry: bool) -> Pulled:
+    say = lambda text: typer.echo(text, err=True)  # noqa: E731
+    received: Optional[Source] = None
+    if messages:
+        if isinstance(source, BackupSource):
+            received = source
+        elif isinstance(source, DeviceSource):
+            if dry:
+                say("What Messages received is backed up and copied only in a real run")
+            else:
+                try:
+                    received = BackupSource(make_backup(serial, destination / "messages-backup", say))
+                except Unavailable as error:
+                    say(str(error))
+                    raise typer.Exit(1)
+        else:
+            raise typer.BadParameter("--messages needs a backup or the device: a Media folder has no Messages in it")
+    with tempfile.TemporaryDirectory() as scratch:
+        items = gather(source, received, Path(scratch), say)
+    if received is not None and received is not source:  # the camera roll comes from the device; Messages from the backup made of it
+        rolled = [item for item in items if item.kind == "camera-roll"]
+        done = pull(source, destination, rolled, dry, say)
+        more = pull(received, destination, [item for item in items if item.kind == "messages"], dry, say)
+        return Pulled(done.copied + more.copied, done.present + more.present, done.failed + more.failed, done.size + more.size)
+    return pull(source, destination, items, dry, say)
+
+
+def kinds_by_year(media: Path) -> set:
+    """(year, photos or videos) of what was copied into media; the video of a Live Photo (beside a photo of its name) is the photo's."""
+    found = set()
+    for folder in media.glob("*/*"):
+        if not (folder.is_dir() and folder.name.isdigit()):
+            continue
+        names = [path.name for path in folder.iterdir() if path.is_file()]
+        stills = {os.path.splitext(name)[0].lower() for name in names if pp.media_of(name) == "photos"}
+        for name in names:
+            kind = pp.media_of(name)
+            if kind == "photos" or (kind == "videos" and os.path.splitext(name)[0].lower() not in stills):
+                found.add((int(folder.name), kind))
+    return found
+
+
+def report(result: Pulled) -> None:
+    if result.failed:
+        typer.echo(f"{len(result.failed)} could not be copied:\n" + "\n".join(f"  {line}" for line in result.failed[:30]), err=True)
+        raise typer.Exit(1)
+
+
+def pull_command(
+    destination: Path = typer.Argument(..., help="The folder to copy into: camera-roll/<year>/ and messages/<year>/ are made in it."),
+    from_backup: Optional[Path] = SourceOptions["from_backup"],
+    from_folder: Optional[Path] = SourceOptions["from_folder"],
+    serial: Optional[str] = SourceOptions["serial"],
+    messages: bool = SourceOptions["messages"],
+    dry_run: bool = typer.Option(False, "--dry-run", help="Copy nothing; say what would be copied. Same as DRY_RUN=true."),
+) -> None:
+    """Copy the photos and videos of an iPhone or iPad into a folder, with their own names and the dates they were taken.
+
+    The camera roll is read from the device's own Photos database: the photos it took and those iCloud keeps on it (under an id,
+    given back their original name), with a Live Photo's video beside its photo; Recently Deleted, shared albums and photos whose
+    original is only in iCloud are left out, and said so. A file already copied is left, so a run that was cut off can be run again.
+    Then `stage` or `import` the folder, or use `device import`, which does it all.
+    """
+    from apple.photos.common import is_dry_run
+    source = open_source(from_backup, from_folder, serial)
+    try:
+        report(copy_from(source, destination.expanduser(), messages, serial, is_dry_run(dry_run)))
+    finally:
+        source.close()
+
+
+def import_command(
+    destination: str = typer.Argument(..., help="The library to import into (a name from `./apple photos libraries`, or the path of a .photoslibrary); with --split, what holds the libraries: a PowerPhotos library group, or a folder of .photoslibrary folders."),
+    work_dir: Path = typer.Option(..., "--work-dir", help="Where the files are copied to first (it can be kept: a rerun goes on from it). A local disk is quickest."),
+    split: bool = typer.Option(False, "--split", help="Import each photo and video into the library `split` files it in, photos-YEAR or videos-YEAR of the DESTINATION (by the date it was taken, in UTC); a year with no library is said and left out."),
+    years: Optional[str] = typer.Option(None, help="Only one year or a range, such as 2018 or 2018-2020."),
+    from_backup: Optional[Path] = SourceOptions["from_backup"],
+    from_folder: Optional[Path] = SourceOptions["from_folder"],
+    serial: Optional[str] = SourceOptions["serial"],
+    messages: bool = SourceOptions["messages"],
+    diff_mode: str = typer.Option("content=identical,filename=ignore", "--diff-mode", help="How a photo the library has is told (see `diff --help`). By default the same bytes, whatever its name: a library made from the device before may have them under another name, and Photos gives a date a second or an hour off."),
+    batch_size: str = typer.Option("500", help="As for `import`."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Copy and import nothing; say what would be. Same as DRY_RUN=true."),
+) -> None:
+    """[macOS only, to import] Copy the photos and videos of an iPhone or iPad (as `device pull` does) and import into Photos those the
+    library lacks, into one library or, with --split, into a library for each year and kind. A rerun goes on from what is done."""
+    from apple.photos.common import is_dry_run
+    from apple.photos.recover import import_found_command
+    from apple.photos.stage import parse_years, split_libraries
+    from apple.platform import require_macos
+    from apple.photos.library_commands import Media, find_library
+    dry = is_dry_run(dry_run)
+    first, last = parse_years(years)
+    if not dry:
+        require_macos()
+    libraries = split_libraries(destination) if split else {"": find_library(destination)}
+    source = open_source(from_backup, from_folder, serial)
+    media = work_dir.expanduser() / "media"
+    try:
+        result = copy_from(source, media, messages, serial, dry)
+    finally:
+        source.close()
+    report(result)
+    if dry and not media.exists():
+        typer.echo("The import is worked out once the files are copied: run without --dry-run, or `device pull` first and then this with --dry-run.", err=True)
+        return
+    targets = []
+    held = kinds_by_year(media)
+    for year, kind in sorted(held):
+        if (first and year < first.year) or (last and year > last.year):
+            continue
+        if split:
+            name = f"{kind}-{year}"
+            if name not in libraries:
+                typer.echo(f"{name}: no such library in {destination}, so its {kind} of {year} are not imported (create it, then run this again)", err=True)
+                continue
+            targets.append((name, kind, year))
+    if not split:
+        targets = [("", "all", None)] if held else []
+    for name, kind, year in targets:
+        typer.echo(f"== {name or destination}", err=True)
+        try:
+            import_found_command(
+                [str(media)], str(libraries[name]), diff_mode=diff_mode, batch_size=batch_size, dry_run=dry, media=Media(kind),
+                since=datetime(year, 1, 1) if year else first, until=datetime(year, 12, 31) if year else last,
+            )
+        except typer.Exit as stop:
+            if stop.exit_code:
+                typer.echo(f"Stopped at {name or destination}: run this again to go on from there.", err=True)
+                raise
