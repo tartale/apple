@@ -4,7 +4,8 @@ Photos reads what macOS's AVFoundation reads: QuickTime and MP4 files, and AVI o
 or DV video. An MPEG-1 or MPEG-2 file (a Video CD's, an old camera's, a DVD's .vob), or an AVI with another codec, it refuses as an
 unrecognized format. Such a file is told by what ffmpeg finds in it, not by its name, and converted with ffmpeg into a scratch
 folder: square pixels (a Video CD's are not), frames and sound timed afresh (an MPEG stream's own times can run apart), and the
-original's date as the video's creation date and the file's time, so Photos files it where the original belongs. The original is
+original's metadata (a title, a comment) with the original's date as the video's creation date and the file's time, so Photos files it
+where the original belongs, and a comment that says what it was converted from (`converted from vcd.mpeg (264,206 bytes)`). The original is
 never changed. ffmpeg is the one imageio-ffmpeg brings (IMAGEIO_FFMPEG_EXE names another), so nothing is to be installed by hand.
 """
 import os
@@ -61,7 +62,8 @@ def convert(path: Path, folder: Path, when: Optional[float] = None) -> Path:
         "-map", "0:v:0", "-map", "0:a:0?",
         "-vf", "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2,setsar=1,setpts=N/FRAME_RATE/TB", "-af", "asetpts=N/SR/TB",
         "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
-        "-movflags", "+faststart", "-metadata", f"creation_time={stamp}", str(target),
+        "-map_metadata", "0", "-movflags", "+faststart", "-metadata", f"creation_time={stamp}",
+        "-metadata", f"comment=converted from {Path(path).name} ({Path(path).stat().st_size:,} bytes)", str(target),
     ], capture_output=True, text=True)
     if result.returncode or not target.exists():
         target.unlink(missing_ok=True)

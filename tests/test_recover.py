@@ -2022,6 +2022,7 @@ def test_a_video_photos_cannot_read_is_converted_into_mp4_dated_as_the_original(
     assert dict((name, when) for name, _, when in given)["vcd.mp4"] == unix("2003-10-04 08:00:00")
     assert "Converted into MP4, as Photos cannot read them as they are" in text and "vcd.mpeg -> vcd.mp4" in text
     assert len((tmp_path / "ffmpeg.log").read_text().splitlines()) == 2 and "creation_time=2003-10-04T08:00:00Z" in (tmp_path / "ffmpeg.log").read_text()
+    assert "-map_metadata 0" in (tmp_path / "ffmpeg.log").read_text() and "comment=converted from vcd.mpeg (8 bytes)" in (tmp_path / "ffmpeg.log").read_text()
     assert (folder / "vcd.mpeg").read_bytes() == b"\x00\x00\x01\xba vcd"  # the original as it was
     assert not list(recover_module.pp.SCRATCH_ROOT.glob("*/vcd.mp4"))  # the MP4 is gone once Photos has it
 
@@ -2047,3 +2048,17 @@ def test_a_video_ffmpeg_cannot_convert_is_named_and_given_to_photos_as_it_is(mac
     result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--all"])
     assert result.exit_code == 0 and "bad.mpg: could not be converted (" in " ".join(result.output.split())
     assert [name for name, _, _ in given] == ["bad.mpg"]
+
+
+def test_a_video_converted_and_imported_by_an_earlier_run_is_not_converted_again(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [("2003-10-04 08:00:00", 999, "vcd.mp4"), ("2005-01-01 00:00:00", 999, "old.mp4")])  # vcd.mp4 from a run before; old.mp4 another date
+    folder = video_folder(tmp_path)
+    opened(monkeypatch, mac.libraries["Source"])
+    given = photos_gets(monkeypatch)
+    monkeypatch.setenv("FAKE_FFMPEG_LOG", str(tmp_path / "ffmpeg.log"))
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--all"])
+    text = " ".join(result.output.split())
+    assert result.exit_code == 0, result.output
+    assert sorted(name for name, _, _ in given) == ["camera.avi", "old.mp4", "phone.mov"]  # old.avi's MP4 is not the one of that other date
+    assert "1 video Photos cannot read as they are the library holds already as MP4 (converted by an earlier run): not imported again" in text
+    assert len((tmp_path / "ffmpeg.log").read_text().splitlines()) == 1

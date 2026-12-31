@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Callable, List, NamedTuple, Optional, Tuple
 
@@ -765,17 +765,31 @@ def without_empty_videos(found: List[Found]) -> Tuple[List[Found], List[Found]]:
     return [item for item in found if item not in empty], empty
 
 
-def converted_where_needed(found: List[Found], folder: Path) -> Tuple[List[Found], List[str]]:
-    """found with each video Photos cannot read replaced by an MP4 of it made in folder (see convert), and the lines that say what was
-    converted or could not be."""
+def converted_where_needed(found: List[Found], folder: Path, library: Path) -> Tuple[List[Found], List[Found]]:
+    """(found with each video Photos cannot read replaced by an MP4 of it made in folder (see convert), the videos of found whose MP4 the
+    library holds already). A conversion is named for the original with .mp4 and dated as it, to the second, so a video of that name
+    and date in the library is the MP4 an earlier run imported: it is not converted and imported again."""
     candidates = [item for item in found if convert.may_need(Path(item.files[0]))]
     if not candidates:
         return found, []
-    out, said = [], []
+    try:
+        photos = pp.library_photos(library)
+        held = {(key[2].lower(), key[0]) for key in photos.visible + photos.hidden}
+    except pp.PowerPhotosError:
+        held = set()
+
+    def converted_before(original: Path) -> bool:
+        when = int(original.stat().st_mtime)
+        return any((f"{original.stem}.mp4".lower(), datetime.fromtimestamp(when + delta, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")) in held for delta in (-1, 0, 1))
+
+    out, there, said = [], [], []
     for item in found:
         original = Path(item.files[0])
         try:
             if item in candidates and convert.needs_converting(original):
+                if converted_before(original):
+                    there.append(item)
+                    continue
                 made = convert.convert(original, folder)
                 out.append(item._replace(files=[str(made)] + item.files[1:], size=made.stat().st_size))
                 said.append(f"  {original} -> {made.name}")
@@ -785,7 +799,9 @@ def converted_where_needed(found: List[Found], folder: Path) -> Tuple[List[Found
         out.append(item)
     if said:
         typer.echo("Converted into MP4, as Photos cannot read them as they are:\n" + "\n".join(said), err=True)
-    return out, said
+    if there:
+        typer.echo(f"{count(len(there), 'video')} Photos cannot read as they are the library holds already as MP4 (converted by an earlier run): not imported again", err=True)
+    return out, there
 
 
 def say_empty(empty: List[Found], what: str) -> None:
@@ -898,7 +914,9 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
                             left -= len(empty)
                             say_empty(empty, "not imported")
                             if converting:
-                                run, _ = converted_where_needed(run, Path(scratch.name))
+                                run, converted_already = converted_where_needed(run, Path(scratch.name), path)
+                                already += len(converted_already)
+                                left -= len(converted_already)
                             before = len(skipped)
                             done = import_unstuck(run, session, skipped) if run else 0
                             imported += done
