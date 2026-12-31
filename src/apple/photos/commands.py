@@ -3,7 +3,7 @@ from typing import Annotated
 
 import typer
 
-from apple.photos import device, library_commands, library_upgrade, recover, stage
+from apple.photos import device, library_commands, library_upgrade, recover, stage, trash
 from apple.photos.backup import run as backup_run
 from apple.photos.organize import run as organize_run
 
@@ -52,5 +52,9 @@ device_app.command("list")(device.list_command)
 device_app.command("pull")(device.pull_command)
 device_app.command("import")(device.import_command)
 app.add_typer(device_app, name="device")
+trash_app = typer.Typer(help="What the libraries hold in Recently Deleted, and a walk through them in Photos to empty it.", no_args_is_help=True)
+trash_app.command("list")(trash.list_command)
+trash_app.command("open")(trash.open_command)
+app.add_typer(trash_app, name="trash")
 app.command("copy")(library_commands.copy_command)
 app.command("split")(library_commands.split_command)
