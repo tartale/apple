@@ -46,7 +46,7 @@ def test_list_names_the_libraries_with_something_in_recently_deleted_and_counts_
     text = said(result)
     assert result.exit_code == 0, result.output
     assert "tom/photos-2018 2 items 4.0 KB; due to be deleted for good from" in text and "photos-2019" not in result.stdout
-    assert "2 items (4.0 KB) in Recently Deleted in 1 library; 1 have nothing there" in text
+    assert "2 items (4.0 KB) in Recently Deleted in 1 library; 1 have none there" in text
     assert "cannot be read" not in text and "stray" not in text  # a file named like a library is none
     due = (datetime.now(timezone.utc) + timedelta(days=20)).strftime("%Y-%m-%d")
     assert due in text
@@ -54,7 +54,7 @@ def test_list_names_the_libraries_with_something_in_recently_deleted_and_counts_
 
 def test_list_says_when_the_30_days_are_over_and_lists_the_items_with_photos(holder):
     deleted_on(holder / "photos-2018.photoslibrary", datetime(2020, 1, 1, tzinfo=timezone.utc))
-    result = runner.invoke(app, ["photos", "trash", "list", str(holder), "--photos"])
+    result = runner.invoke(app, ["photos", "trash", "list", str(holder), "--all"])
     text = said(result)
     assert "30 days over since 2020-01-31: Photos deletes them when it next opens the library" in text
     assert "deleted 2020-01-01 taken 2018-06-01 1.0 KB a.jpg" in text and "kept.jpg" not in text
@@ -115,3 +115,17 @@ def test_open_is_for_macos_only(holder, monkeypatch):
     monkeypatch.setattr(apple_platform, "is_macos", lambda: False)
     result = runner.invoke(app, ["photos", "trash", "open", str(holder)])
     assert result.exit_code == 2 and "macOS only" in result.output
+
+
+def test_photos_or_videos_lists_only_that_kind(holder):
+    add_photos(make_library(holder, "videos-2018", 19607), [("2018-07-01 12:00:00", 2000, "clip.mov", "trashed")])
+    videos = runner.invoke(app, ["photos", "trash", "list", str(holder), "--videos"])
+    text = said(videos)
+    assert videos.exit_code == 0 and "tom/videos-2018 1 video" in text and "clip.mov" in text and "photos-2018" not in videos.stdout
+    assert "1 video (2.0 KB) in Recently Deleted in 1 library; 2 have none there" in text
+    photos = runner.invoke(app, ["photos", "trash", "list", str(holder), "--photos"])
+    assert "a.jpg" in photos.stdout and "clip.mov" not in photos.stdout and "2 photos" in said(photos)
+    plain = runner.invoke(app, ["photos", "trash", "list", str(holder)])
+    assert "a.jpg" not in plain.stdout and "tom/videos-2018" in plain.stdout  # the libraries only, of every kind
+    both = runner.invoke(app, ["photos", "trash", "list", str(holder), "--photos", "--videos"])
+    assert both.exit_code == 2

@@ -106,11 +106,19 @@ SourcesArgument = Annotated[
 
 def list_command(
     sources: SourcesArgument,
-    photos: Annotated[bool, typer.Option("--photos", help="Also list each item: when it was deleted, when it was taken, its size and its name.")] = False,
+    all_items: Annotated[bool, typer.Option("--all", help="Also list each item: when it was deleted, when it was taken, its size and its name.")] = False,
+    photos: Annotated[bool, typer.Option("--photos", help="As --all, for the photos only; the libraries and their totals too are of photos only.")] = False,
+    videos: Annotated[bool, typer.Option("--videos", help="As --all, for the videos only; the libraries and their totals too are of videos only.")] = False,
 ) -> None:
     """List the libraries that have something in Recently Deleted: how many items, their size, and when Photos deletes the first of them
-    for good (30 days after it was deleted). It reads the databases only, so it runs anywhere the libraries can be read."""
-    rows = read_all(libraries_of(sources))
+    for good (30 days after it was deleted). --all, --photos or --videos also lists the items. It reads the databases only, so it runs
+    anywhere the libraries can be read."""
+    if all_items + photos + videos > 1:
+        raise typer.BadParameter("give one of --all, --photos and --videos")
+    kind = "photos" if photos else "videos" if videos else None
+    noun = {"photos": "photo", "videos": "video"}.get(kind, "item")
+    rows = [(label, path, held if held is None or kind is None else [item for item in held if (pp.media_of(item.name) or "photos") == kind])
+            for label, path, held in read_all(libraries_of(sources))]
     empty = [label for label, _, held in rows if held == []]
     shown = [(label, held) for label, _, held in rows if held]
     width = max((len(label) for label, _ in shown), default=0)
@@ -118,15 +126,15 @@ def list_command(
         due = min((item.deleted + timedelta(days=KEPT_DAYS) for item in held if item.deleted), default=None)
         gone = "" if due is None else f"; due to be deleted for good from {day(due)}" if due > datetime.now(timezone.utc) else \
             f"; {KEPT_DAYS} days over since {day(due)}: Photos deletes them when it next opens the library"
-        typer.echo(f"{label.ljust(width)}  {count(len(held), 'item'):>10}  {format_size(sum(item.size for item in held)):>9}{gone}")
-        if photos:
+        typer.echo(f"{label.ljust(width)}  {count(len(held), noun):>11}  {format_size(sum(item.size for item in held)):>9}{gone}")
+        if all_items or kind:
             for item in sorted(held, key=lambda item: (item.deleted or datetime.min.replace(tzinfo=timezone.utc), item.name)):
                 typer.echo(f"    deleted {day(item.deleted)}  taken {day(item.taken)}  {format_size(item.size):>9}  {item.name}")
     if shown:
         total = sum(len(held) for _, held in shown)
-        typer.echo(f"{count(total, 'item')} ({format_size(sum(item.size for _, held in shown for item in held))}) in Recently Deleted in {libraries(len(shown))}" + (f"; {len(empty)} have nothing there" if empty else ""), err=True)
+        typer.echo(f"{count(total, noun)} ({format_size(sum(item.size for _, held in shown for item in held))}) in Recently Deleted in {libraries(len(shown))}" + (f"; {len(empty)} have none there" if empty else ""), err=True)
     else:
-        typer.echo(f"Nothing in Recently Deleted in {libraries(len(empty))}", err=True)
+        typer.echo(f"No {noun}s in Recently Deleted in {libraries(len(empty))}", err=True)
 
 
 def enter_pressed() -> bool:
