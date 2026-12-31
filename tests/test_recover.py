@@ -696,12 +696,43 @@ def test_a_failed_import_is_an_error_and_exits_1(mac, monkeypatch, tmp_path):
     assert "Imported 0 of 2 missing files; 1 error, 1 skipped" in result.output
 
 
-def test_photos_photos_already_had_are_not_missing(mac, monkeypatch, tmp_path):
-    placeholders(mac)
-    folder = found_folder(tmp_path)
+def photos_takes(monkeypatch, mac, lands):
+    """A Photos that imports the files it is given whose names are in lands into Source, and says it imported only those it was told
+    to take of them (`take`); the rest it does not import (it has them, or cannot read them)."""
+
+    def import_files(found, force=False, timeout=None):
+        held = [(key[0], int(key[1]), key[2]) for key in pp.library_photos(mac.libraries["Source"]).visible.elements()]
+        arriving = [(WHEN, os.stat(item.files[0]).st_size, Path(item.files[0]).name) for item in found if Path(item.files[0]).name in lands]
+        add_photos(mac.libraries["Source"], held + arriving)
+        return sum(1 for item in found if Path(item.files[0]).name in lands.get("take", lands))
+
+    monkeypatch.setattr(recover_module, "import_files", import_files)
+
+
+def test_what_photos_did_not_import_is_named_and_counted(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = tmp_path / "backup"
+    make_file(folder / "one.heic")
+    make_file(folder / "broken.mpeg", LATER, size=300)
     opened(monkeypatch, mac.libraries["Source"])
-    monkeypatch.setenv("FAKE_IMPORT_COUNT", "1")  # Photos took one of the two: it already had the other
-    assert "Imported 1 of 1 missing files; 0 errors, 0 skipped" in import_found(found_list(tmp_path, "--folders", str(folder))).output
+    photos_takes(monkeypatch, mac, {"one.heic": 1})
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source"])
+    text = " ".join(result.output.split())
+    assert result.exit_code == 0, result.output
+    assert "Photos did not import 1 file it was given" in text and "broken.mpeg" in text.split("did not import")[1]
+    assert "Imported 1 of 2 missing files; 0 errors, 1 not imported by Photos (listed above), 0 skipped" in text
+
+
+def test_what_photos_had_already_is_not_missing(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = tmp_path / "backup"
+    make_file(folder / "one.heic")
+    make_file(folder / "two.heic", LATER, size=300)
+    opened(monkeypatch, mac.libraries["Source"])
+    photos_takes(monkeypatch, mac, {"one.heic": 1, "two.heic": 1, "take": {"one.heic": 1}})  # two.heic it took for one it has: it is in the library
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source"])
+    text = " ".join(result.output.split())
+    assert result.exit_code == 0 and "did not import" not in text and "Imported 1 of 1 missing files; 0 errors, 0 skipped" in text
 
 
 def test_a_list_can_be_imported_from_the_paths_it_names(mac, monkeypatch, tmp_path):

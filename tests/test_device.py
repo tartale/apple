@@ -480,7 +480,12 @@ def photos_imports(monkeypatch, mac):
         if os.environ.get("FAIL"):
             raise device_module.pp.PowerPhotosError("Photos stopped")
         calls.append([Path(item.files[0]).name for item in found])
-        return len(found)
+        taken = [item for item in found if Path(item.files[0]).name != os.environ.get("REFUSE")]  # a file Photos cannot read
+        if os.environ.get("REFUSE"):  # what it imports is in the library afterwards, as with Photos
+            library = mac.libraries["Source"]
+            held = [(key[0], int(key[1]), key[2]) for key in device_module.pp.library_photos(library).visible.elements()]
+            add_photos(library, held + [("2019-01-01 00:00:00", os.stat(item.files[0]).st_size, Path(item.files[0]).name) for item in taken])
+        return len(taken)
 
     monkeypatch.setattr(recover_module, "import_files", import_files)
     monkeypatch.setattr(recover_module, "wait_until_settled", lambda *args: True)
@@ -593,3 +598,31 @@ def test_a_photo_is_filed_and_dated_by_its_own_date_as_photos_will_date_it(tmp_p
     assert not (tmp_path / "out" / ".incoming").exists()
     again = pull(tmp_path / "out", "--from-folder", media)  # a rerun finds them where they were filed
     assert again.exit_code == 0 and "3 were there already" in again.output and "Copied 0 files" in again.output
+
+
+def test_a_big_video_whose_size_an_older_ios_kept_in_32_bits_and_a_renamed_copy_count_as_held(tmp_path):
+    holder = tmp_path / "libraries"
+    holder.mkdir()
+    big = 2_832_066_684  # over 2 GB: iOS 12 records it below 0
+    add_photos(make_library(holder, "lib", 19607), [("2016-11-24 21:03:12", big, "IMG_0317.MOV"), ("2020-01-01 00:00:00", 11, "IMG_0003-2.JPG")])
+    media = make_media(tmp_path / "Media", [ASSETS[2]])  # IMG_0003.JPG, 11 bytes, of 2019
+    source = device_module.FolderSource(media)
+    items = [device_module.Item("camera-roll", "V", "DCIM/x/IMG_0317.MOV", "IMG_0317.MOV", 0.0, size=big - 2**32),
+             device_module.Item("camera-roll", "P", "DCIM/x/IMG_0003.JPG", "IMG_0003.JPG", 0.0, size=11),
+             device_module.Item("camera-roll", "Q", "DCIM/x/IMG_0004.JPG", "IMG_0004.JPG", 0.0, size=11)]
+    keep = device_module.not_held({"": holder / "lib.photoslibrary"}, False, None, None, lambda text: None)(items, source)
+    assert [item.key for item in keep] == ["Q"]  # the video, under its true size; IMG_0003 as the library named its copy; not another name
+
+
+def test_a_file_photos_did_not_import_keeps_what_was_copied(tmp_path, mac, monkeypatch, photos_imports):
+    calls, open_in_photos = photos_imports
+    add_photos(mac.libraries["Source"], [])
+    open_in_photos(mac.libraries["Source"])
+    monkeypatch.setenv("REFUSE", "IMG_0006.MOV")
+    work = tmp_path / "work"
+    result = device_import("Source", "--work-dir", work, "--from-folder", make_media(tmp_path / "Media"))
+    text = " ".join(result.output.split())
+    assert result.exit_code == 0, result.output
+    assert "Photos did not import 1 file it was given" in text and "IMG_0006.MOV" in text.split("did not import")[1]
+    assert "is kept: it holds what was not imported, 1 that Photos did not import into Source" in text and (work / "media").is_dir()
+    assert "Everything copied is in its library" not in text
