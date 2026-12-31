@@ -7,7 +7,8 @@ with the video of a Live Photo beside its photo. Recently Deleted is left out, a
 (the device keeps a small copy). The files are reached one of three ways, a Source:
 
 - the device, over USB (pymobiledevice3's AFC, which sees /var/mobile/Media);
-- a backup of it (a folder with Manifest.db; an encrypted one is read with pyiosbackup and its password), which also holds what
+- a backup of it (a folder with Manifest.db; an encrypted one is read with pyiosbackup and its password, one another tool decrypted
+  as it is), which also holds what
   Messages received (Library/SMS/Attachments), dated by the backup;
 - a folder holding the device's Media folder as a backup extraction left it (<backup>.unback/CameraRollDomain/Media).
 
@@ -132,7 +133,9 @@ class BackupSource(Source):
             manifest = plistlib.loads((folder / "Manifest.plist").read_bytes())
         except (OSError, plistlib.InvalidFileException):
             raise Unavailable(f"{folder} is not a backup of a device (it has no readable Manifest.plist)")
-        self.folder, self.label, self.encrypted = folder, str(folder), bool(manifest.get("IsEncrypted"))
+        self.folder, self.label = folder, str(folder)
+        # a backup decrypted by another tool (mvt-ios decrypt-backup) still says it is encrypted, but its Manifest.db is plain SQLite
+        self.encrypted = bool(manifest.get("IsEncrypted")) and not is_plain_database(folder / "Manifest.db")
         self.files: Dict[Tuple[str, str], tuple] = {}  # (domain, path) -> (file id, size, when it was last changed)
         if self.encrypted:
             import pyiosbackup
@@ -295,6 +298,14 @@ def ask_to_go_on(question: str) -> bool:
     return typer.confirm(question, default=False, err=True)
 
 
+def is_plain_database(path: Path) -> bool:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(16) == b"SQLite format 3\x00"
+    except OSError:
+        return False
+
+
 class DeviceSource(Source):
     """A device, over USB or Wi-Fi (see pick), read through AFC (its /var/mobile/Media). The device must trust this computer (it asks
     when it is first plugged in) and be unlocked."""
@@ -358,14 +369,16 @@ def install_hint() -> str:
 def roll_items(database: Path, source: Source) -> Tuple[List[Item], Dict[str, int]]:
     """The camera roll's photos and videos from a copy of the device's Photos database, and how many were left out and why."""
     def read(db: sqlite3.Connection) -> list:
-        columns = {row[1] for row in db.execute("pragma table_info(ZASSET)")}
+        tables = {row[0] for row in db.execute("select name from sqlite_master where type = 'table'")}
+        assets = "ZASSET" if "ZASSET" in tables else "ZGENERICASSET"  # the table's name before iOS 14
+        columns = {row[1] for row in db.execute(f"pragma table_info({assets})")}
         attributes = {row[1] for row in db.execute("pragma table_info(ZADDITIONALASSETATTRIBUTES)")}
         original = "coalesce(x.ZORIGINALFILENAME, a.ZFILENAME)" if "ZORIGINALFILENAME" in attributes else "a.ZFILENAME"
         subtype = "a.ZKINDSUBTYPE" if "ZKINDSUBTYPE" in columns else "0"
         size = "x.ZORIGINALFILESIZE" if "ZORIGINALFILESIZE" in attributes else "null"
         return db.execute(
             f"select a.ZUUID, a.ZDIRECTORY, a.ZFILENAME, {original}, a.ZDATECREATED, {subtype}, a.ZTRASHEDSTATE, {size} "
-            "from ZASSET a left join ZADDITIONALASSETATTRIBUTES x on x.ZASSET = a.Z_PK"
+            f"from {assets} a left join ZADDITIONALASSETATTRIBUTES x on x.ZASSET = a.Z_PK"
         ).fetchall()
 
     # a copy of the database, opened as one that can be written: its write-ahead log, where the newest changes are, is read only then

@@ -42,14 +42,14 @@ ASSETS = [
 ]
 
 
-def make_media(root: Path, assets=ASSETS) -> Path:
-    """A device's Media folder: the files, and a Photos database that lists them as a device's does."""
+def make_media(root: Path, assets=ASSETS, table: str = "ZASSET") -> Path:
+    """A device's Media folder: the files, and a Photos database that lists them as a device's does (before iOS 14, in ZGENERICASSET)."""
     (root / "PhotoData").mkdir(parents=True)
     db = sqlite3.connect(root / "PhotoData" / "Photos.sqlite")
-    db.execute("create table ZASSET (Z_PK integer primary key, ZUUID text, ZDIRECTORY text, ZFILENAME text, ZDATECREATED real, ZKINDSUBTYPE integer, ZTRASHEDSTATE integer)")
+    db.execute(f"create table {table} (Z_PK integer primary key, ZUUID text, ZDIRECTORY text, ZFILENAME text, ZDATECREATED real, ZKINDSUBTYPE integer, ZTRASHEDSTATE integer)")
     db.execute("create table ZADDITIONALASSETATTRIBUTES (Z_PK integer primary key, ZASSET integer, ZORIGINALFILENAME text)")
     for number, (uuid, folder, stored, name, taken, live, trashed, there, content) in enumerate(assets, 1):
-        db.execute("insert into ZASSET values (?, ?, ?, ?, ?, ?, ?)", (number, uuid, folder, stored, unix(taken) - APPLE_EPOCH + 0.75, 2 if live else 0, int(trashed)))
+        db.execute(f"insert into {table} values (?, ?, ?, ?, ?, ?, ?)", (number, uuid, folder, stored, unix(taken) - APPLE_EPOCH + 0.75, 2 if live else 0, int(trashed)))
         db.execute("insert into ZADDITIONALASSETATTRIBUTES values (?, ?, ?)", (number, number, name))
         if there:
             path = root / folder / stored
@@ -518,3 +518,17 @@ def test_the_cleanup_takes_what_the_tool_made_in_any_run_and_nothing_else(tmp_pa
     assert device_import("Source", "--work-dir", kept, "--no-pull").exit_code == 0
     left = sorted(path.relative_to(kept).as_posix() for path in kept.rglob("*") if path.is_file())
     assert left == [".made-by-apple", "media/camera-roll/2018/mine.txt"]
+
+
+def test_a_device_from_before_ios_14_is_read_too(tmp_path):
+    result = pull(tmp_path / "out", "--from-folder", make_media(tmp_path / "Media", table="ZGENERICASSET"))
+    assert result.exit_code == 0, result.output
+    assert "camera-roll/2019/IMG_0003.JPG" in tree(tmp_path / "out")
+
+
+def test_a_backup_another_tool_decrypted_is_read_without_a_password(tmp_path):
+    backup = make_backup(tmp_path / "backup", make_media(tmp_path / "Media"), {})
+    (backup / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": True}))  # what mvt-ios decrypt-backup leaves
+    result = pull(tmp_path / "out", "--from-backup", backup)
+    assert result.exit_code == 0, result.output
+    assert "camera-roll/2019/IMG_0003.JPG" in tree(tmp_path / "out")
