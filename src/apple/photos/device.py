@@ -215,7 +215,8 @@ def pick(devices: List[Reachable], wanted: Optional[str], connection: Optional[s
             raise Unavailable(f"{wanted or 'No device'} cannot be reached over {'USB' if connection == USB else 'Wi-Fi'}" + (f"; these can: {'; '.join(map(str, found))}" if found else ""))
     else:
         if not found:
-            raise Unavailable("No iPhone or iPad can be reached. Plug one in over USB and unlock it (to import what an earlier run copied, add --no-pull).")
+            raise Unavailable("No iPhone or iPad can be reached, over USB or Wi-Fi. Plug one in over USB and unlock it; one on Wi-Fi shows only while "
+                              "it is awake and unlocked (to import what an earlier run copied, add --no-pull).")
         usb = [device for device in found if device.connection == USB]
         if len({device.serial for device in found}) == 1 and usb:
             return usb[0]  # one device, plugged in: USB, the default, whether or not it is on Wi-Fi too

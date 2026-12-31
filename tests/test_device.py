@@ -345,7 +345,7 @@ def test_a_device_reached_only_over_wifi_is_read_only_after_a_warning_unless_wif
 
 
 def test_what_cannot_be_reached_is_said():
-    for devices, wanted, connection, said in (([], None, None, "No iPhone or iPad can be reached"),
+    for devices, wanted, connection, said in (([], None, None, "No iPhone or iPad can be reached, over USB or Wi-Fi"),
                                               ([MINE_USB], "Nope", None, "No device named Nope"),
                                               ([MINE_USB], None, "wifi", "cannot be reached over Wi-Fi")):
         with pytest.raises(device_module.Unavailable) as stopped:
