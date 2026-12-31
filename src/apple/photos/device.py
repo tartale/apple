@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
@@ -174,21 +175,126 @@ class BackupSource(Source):
                 yield path, when
 
 
-class DeviceSource(Source):
-    """A device on USB, read through AFC (its /var/mobile/Media). The device must trust this computer: it asks when it is first
-    plugged in, and is unlocked."""
+CONNECT_SECONDS = 30  # what a device is given to answer; one that does not (asleep, or gone from Wi-Fi) is not waited on
 
-    def __init__(self, serial: Optional[str] = None) -> None:
+
+async def within_time(step):
+    try:
+        return await asyncio.wait_for(step, CONNECT_SECONDS)
+    except asyncio.TimeoutError:
+        raise Unavailable(f"The device did not answer in {CONNECT_SECONDS} seconds. Unlock it, keep it connected, and run this again.")
+
+
+USB, WIFI = "usb", "wifi"
+
+
+class Reachable(NamedTuple):
+    """A device the computer can read: its serial, how (usb or wifi), and its name, model and iOS version when it answered."""
+    serial: str
+    connection: str
+    name: str = ""
+    model: str = ""
+    ios: str = ""
+
+    def __str__(self) -> str:
+        how = "USB" if self.connection == USB else "Wi-Fi"
+        return f"{self.name or 'a device'} ({', '.join(part for part in (self.model, self.ios and 'iOS ' + self.ios) if part) or self.serial}) over {how}"
+
+
+def pick(devices: List[Reachable], wanted: Optional[str], connection: Optional[str], choose: Callable[[str, List[Reachable]], Reachable],
+         confirm: Callable[[str], bool]) -> Reachable:
+    """The device and connection to read. --device (a name or a serial) and --connection narrow what is reachable. One device on
+    USB is read without asking, even when it is on Wi-Fi too; when more than one device, or more than one connection, is left,
+    choose(why, options) picks one; one reachable only over Wi-Fi, when Wi-Fi was not asked for, is read only if confirm(warning)."""
+    found = [device for device in devices if not wanted or wanted in (device.serial,) or device.name.lower() == wanted.lower()]
+    if wanted and not found:
+        raise Unavailable(f"No device named {wanted} (or with that serial) can be reached" + (f"; these can: {'; '.join(map(str, devices))}" if devices else ""))
+    if connection:
+        options = [device for device in found if device.connection == connection]
+        if not options:
+            raise Unavailable(f"{wanted or 'No device'} cannot be reached over {'USB' if connection == USB else 'Wi-Fi'}" + (f"; these can: {'; '.join(map(str, found))}" if found else ""))
+    else:
+        if not found:
+            raise Unavailable("No iPhone or iPad can be reached. Plug one in over USB and unlock it (to import what an earlier run copied, add --no-pull).")
+        usb = [device for device in found if device.connection == USB]
+        if len({device.serial for device in found}) == 1 and usb:
+            return usb[0]  # one device, plugged in: USB, the default, whether or not it is on Wi-Fi too
+        if not usb:
+            warning = ("No device is plugged in over USB; " + ("this one" if len(found) == 1 else "these") + " can be reached only over Wi-Fi, which is slower, and a "
+                       "device that locks or sleeps stops answering (run it again to go on from there).")
+            if len(found) == 1:
+                if not confirm(f"{warning}\n  {found[0]}\nGo on over Wi-Fi?"):
+                    raise Unavailable("Not read: plug it in over USB, or give --connection wifi.")
+                return found[0]
+            return choose(warning, found)
+        options = found
+    if len(options) == 1:
+        return options[0]
+    return choose("More than one device, or connection, can be read:", options)
+
+
+def reachable_devices() -> List[Reachable]:
+    """Every device the computer can reach, over USB and over Wi-Fi (one it has paired with that shows on the network), with the name,
+    model and iOS version of each that answers within CONNECT_SECONDS."""
+    from pymobiledevice3 import usbmux
+    from pymobiledevice3.lockdown import create_using_usbmux
+
+    async def gather() -> List[Reachable]:
+        found = []
+        for device in await within_time(usbmux.list_devices()):
+            connection = USB if device.is_usb else WIFI
+            try:
+                lockdown = await within_time(create_using_usbmux(serial=device.serial, connection_type="USB" if device.is_usb else "Network", autopair=False))
+                found.append(Reachable(device.serial, connection, lockdown.display_name or "", lockdown.product_type or "", lockdown.product_version or ""))
+            except Exception as error:
+                found.append(Reachable(device.serial, connection, f"(not answering, or not trusted: {type(error).__name__})"))
+        return found
+
+    try:
+        return asyncio.run(gather())
+    except Exception as error:
+        raise Unavailable(f"Devices cannot be listed ({type(error).__name__}: {error}). macOS always runs the service that sees them (usbmuxd); on Linux install it: {install_hint()}")
+
+
+def ask_which(why: str, options: List[Reachable]) -> Reachable:
+    """Asks at the terminal which device and connection to read; without one, says what to give instead."""
+    listed = "\n".join(f"  {number}. {device}   {device.serial}" for number, device in enumerate(options, 1))
+    if not sys.stdin.isatty():
+        raise Unavailable(f"{why}\n{listed}\nSay which with --device (a name or a serial) and --connection usb|wifi.")
+    typer.echo(f"{why}\n{listed}", err=True)
+    while True:
+        answer = typer.prompt(f"Which one (1-{len(options)})", err=True).strip()
+        if answer.isdigit() and 1 <= int(answer) <= len(options):
+            return options[int(answer) - 1]
+
+
+def ask_to_go_on(question: str) -> bool:
+    if not sys.stdin.isatty():
+        typer.echo(question.rsplit("\n", 1)[0], err=True)
+        return False
+    return typer.confirm(question, default=False, err=True)
+
+
+class DeviceSource(Source):
+    """A device, over USB or Wi-Fi (see pick), read through AFC (its /var/mobile/Media). The device must trust this computer (it asks
+    when it is first plugged in) and be unlocked."""
+
+    def __init__(self, wanted: Optional[str] = None, connection: Optional[str] = None) -> None:
         from pymobiledevice3.lockdown import create_using_usbmux
         from pymobiledevice3.services.afc import AfcService
+        self.device = pick(reachable_devices(), wanted, connection, ask_which, ask_to_go_on)
         self.loop = asyncio.new_event_loop()
         try:
-            self.lockdown = self.run(create_using_usbmux(serial=serial))
-            self.afc = self.run(AfcService(self.lockdown).__aenter__())
+            kind = "USB" if self.device.connection == USB else "Network"
+            self.lockdown = self.run(within_time(create_using_usbmux(serial=self.device.serial, connection_type=kind)))
+            self.afc = self.run(within_time(AfcService(self.lockdown).__aenter__()))
+        except Unavailable:
+            self.loop.close()
+            raise
         except Exception as error:
             self.loop.close()
-            raise Unavailable(f"No device to read ({type(error).__name__}: {error}). Plug it in, unlock it, and tap Trust when it asks.")
-        self.label = f"{self.lockdown.display_name or 'the device'} ({self.lockdown.product_type}, iOS {self.lockdown.product_version})"
+            raise Unavailable(f"{self.device} could not be read ({type(error).__name__}: {error}). Unlock it, and tap Trust if it asks.")
+        self.label = str(self.device)
 
     def run(self, step):
         return self.loop.run_until_complete(step)
@@ -222,31 +328,6 @@ class DeviceSource(Source):
             self.run(self.afc.__aexit__(None, None, None))
         finally:
             self.loop.close()
-
-
-def connected_devices() -> List[dict]:
-    """The devices plugged in: serial, name, model and iOS version of each (what is known of one that does not trust this computer)."""
-    from pymobiledevice3 import usbmux
-    from pymobiledevice3.lockdown import create_using_usbmux
-
-    async def gather() -> List[dict]:
-        found = []
-        for device in await usbmux.list_devices():
-            if not device.is_usb:
-                continue
-            row = {"serial": device.serial, "name": "", "model": "", "ios": ""}
-            try:
-                lockdown = await create_using_usbmux(serial=device.serial, autopair=False)
-                row.update(name=lockdown.display_name or "", model=lockdown.product_type, ios=lockdown.product_version)
-            except Exception as error:
-                row["name"] = f"(not trusted yet: {type(error).__name__})"
-            found.append(row)
-        return found
-
-    try:
-        return asyncio.run(gather())
-    except Exception as error:
-        raise Unavailable(f"Devices cannot be listed ({type(error).__name__}: {error}). macOS always runs the service that sees them (usbmuxd); on Linux install it: {install_hint()}")
 
 
 def install_hint() -> str:
@@ -403,7 +484,7 @@ def pull(source: Source, destination: Path, items: List[Item], dry: bool, say: C
     return Pulled(copied, present, failed, moved)
 
 
-def make_backup(serial: Optional[str], folder: Path, say: Callable[[str], None]) -> Path:
+def make_backup(device: Reachable, folder: Path, say: Callable[[str], None]) -> Path:
     """Backs up what Messages received on the device into folder (a backup of only that: the device still reads everything for it,
     so this takes a while), and returns the backup's own folder. An encrypted backup needs its password."""
     from pymobiledevice3.lockdown import create_using_usbmux
@@ -413,7 +494,7 @@ def make_backup(serial: Optional[str], folder: Path, say: Callable[[str], None])
         return any(ATTACHMENTS in (text or "") for text in (file.device_name, file.file_name, file.relative_path))
 
     async def run() -> str:
-        lockdown = await create_using_usbmux(serial=serial)
+        lockdown = await within_time(create_using_usbmux(serial=device.serial, connection_type="USB" if device.connection == USB else "Network"))
         service = Mobilebackup2Service(lockdown)
         password = os.environ.get(PASSWORD_VARIABLE, "") if await service.get_will_encrypt() else ""
         await service.backup(full=True, backup_directory=folder, filter_callback=wanted, password=password, progress_callback=lambda done: progress.update(f"Backing up what Messages received: {done:.0f}%"))
@@ -425,15 +506,17 @@ def make_backup(serial: Optional[str], folder: Path, say: Callable[[str], None])
     return folder / asyncio.run(run())
 
 
-def open_source(from_backup: Optional[Path], from_folder: Optional[Path], serial: Optional[str]) -> Source:
+def open_source(from_backup: Optional[Path], from_folder: Optional[Path], wanted: Optional[str] = None, connection: Optional[str] = None) -> Source:
     if from_backup and from_folder:
         raise typer.BadParameter("--from-backup and --from-folder are two places to copy from: give one")
+    if (from_backup or from_folder) and (wanted or connection):
+        raise typer.BadParameter("--device and --connection choose a device to copy from, not a backup or a folder")
     try:
         if from_backup:
             return BackupSource(from_backup.expanduser(), ask=lambda: typer.prompt(f"Password of the encrypted backup (or set {PASSWORD_VARIABLE})", hide_input=True))
         if from_folder:
             return FolderSource(from_folder.expanduser())
-        return DeviceSource(serial)
+        return DeviceSource(wanted, connection)
     except Unavailable as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(1)
@@ -455,29 +538,36 @@ def gather(source: Source, messages: Optional[Source], scratch: Path, say: Calla
     return items
 
 
+class Connection(str, Enum):
+    usb = USB
+    wifi = WIFI
+
+
 SourceOptions = dict(
     from_backup=typer.Option(None, "--from-backup", help="Copy from a backup of the device (the folder with Manifest.plist) instead of the device itself. An encrypted backup needs its password: APPLE_PHOTOS_BACKUP_PASSWORD, or it is asked for."),
     from_folder=typer.Option(None, "--from-folder", help="Copy from the device's Media folder as a backup extraction left it (<backup>.unback/CameraRollDomain/Media) instead of the device itself."),
-    serial=typer.Option(None, "--serial", help="Which device, when more than one is plugged in (`device list` shows their serials)."),
+    device=typer.Option(None, "--device", help="Which device: its name or its serial (`device list` shows them). Without it, the only one, or you are asked."),
+    connection=typer.Option(None, "--connection", help="usb or wifi. Without it USB, and a device that can be reached only over Wi-Fi is read only if you say so when asked (Wi-Fi is slower, and a device that sleeps stops answering)."),
     messages=typer.Option(False, "--messages", help="Also copy the photos and videos Messages received. They are only in a backup: with a device one is made of them first, which takes a while; with --from-backup they are read from it."),
 )
 
 
 def list_command() -> None:
-    """List the iPhones and iPads plugged in over USB: serial, name, model and iOS version."""
+    """List the iPhones and iPads that can be read, one line for each way: serial, connection (usb or wifi), name, model and iOS version.
+    A device paired with this computer can be reached over Wi-Fi too (Finder's "Show this iPhone when on Wi-Fi")."""
     try:
-        found = connected_devices()
+        found = reachable_devices()
     except Unavailable as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(1)
     if not found:
-        typer.echo("No device is plugged in over USB.", err=True)
+        typer.echo("No iPhone or iPad can be reached: plug one in over USB and unlock it.", err=True)
         raise typer.Exit(1)
-    for row in found:
-        typer.echo("\t".join((row["serial"], row["name"], row["model"], row["ios"])))
+    for device in sorted(found, key=lambda device: (device.connection != USB, device.name, device.serial)):
+        typer.echo("\t".join((device.serial, device.connection, device.name, device.model, device.ios)))
 
 
-def copy_from(source: Source, destination: Path, messages: bool, serial: Optional[str], dry: bool) -> Pulled:
+def copy_from(source: Source, destination: Path, messages: bool, dry: bool) -> Pulled:
     say = lambda text: typer.echo(text, err=True)  # noqa: E731
     received: Optional[Source] = None
     if messages:
@@ -488,7 +578,7 @@ def copy_from(source: Source, destination: Path, messages: bool, serial: Optiona
                 say("What Messages received is backed up and copied only in a real run")
             else:
                 try:
-                    received = BackupSource(make_backup(serial, destination / "messages-backup", say))
+                    received = BackupSource(make_backup(source.device, destination / "messages-backup", say))
                 except Unavailable as error:
                     say(str(error))
                     raise typer.Exit(1)
@@ -529,7 +619,8 @@ def pull_command(
     destination: Path = typer.Argument(..., help="The folder to copy into: camera-roll/<year>/ and messages/<year>/ are made in it."),
     from_backup: Optional[Path] = SourceOptions["from_backup"],
     from_folder: Optional[Path] = SourceOptions["from_folder"],
-    serial: Optional[str] = SourceOptions["serial"],
+    device: Optional[str] = SourceOptions["device"],
+    connection: Optional[Connection] = SourceOptions["connection"],
     messages: bool = SourceOptions["messages"],
     dry_run: bool = typer.Option(False, "--dry-run", help="Copy nothing; say what would be copied. Same as DRY_RUN=true."),
 ) -> None:
@@ -541,9 +632,9 @@ def pull_command(
     Then `stage` or `import` the folder, or use `device import`, which does it all.
     """
     from apple.photos.common import is_dry_run
-    source = open_source(from_backup, from_folder, serial)
+    source = open_source(from_backup, from_folder, device, connection and connection.value)
     try:
-        report(copy_from(source, destination.expanduser(), messages, serial, is_dry_run(dry_run)))
+        report(copy_from(source, destination.expanduser(), messages, is_dry_run(dry_run)))
     finally:
         source.close()
 
@@ -555,8 +646,10 @@ def import_command(
     years: Optional[str] = typer.Option(None, help="Only one year or a range, such as 2018 or 2018-2020."),
     from_backup: Optional[Path] = SourceOptions["from_backup"],
     from_folder: Optional[Path] = SourceOptions["from_folder"],
-    serial: Optional[str] = SourceOptions["serial"],
+    device: Optional[str] = SourceOptions["device"],
+    connection: Optional[Connection] = SourceOptions["connection"],
     messages: bool = SourceOptions["messages"],
+    no_pull: bool = typer.Option(False, "--no-pull", help="Import what an earlier run copied into --work-dir, without reading the device again (it need not be plugged in). Not with the options that say where to copy from."),
     diff_mode: str = typer.Option("content=identical,filename=ignore", "--diff-mode", help="How a photo the library has is told (see `diff --help`). By default the same bytes, whatever its name: a library made from the device before may have them under another name, and Photos gives a date a second or an hour off."),
     batch_size: str = typer.Option("500", help="As for `import`."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Copy and import nothing; say what would be. Same as DRY_RUN=true."),
@@ -572,14 +665,20 @@ def import_command(
     first, last = parse_years(years)
     if not dry:
         require_macos()
+    if no_pull and (from_backup or from_folder or device or connection or messages):
+        raise typer.BadParameter("--no-pull imports what is already in --work-dir: --from-backup, --from-folder, --device, --connection and --messages say where to copy from")
     libraries = split_libraries(destination) if split else {"": find_library(destination)}
-    source = open_source(from_backup, from_folder, serial)
     media = work_dir.expanduser() / "media"
-    try:
-        result = copy_from(source, media, messages, serial, dry)
-    finally:
-        source.close()
-    report(result)
+    if no_pull:
+        if not media.is_dir():
+            raise typer.BadParameter(f"{media} does not exist: nothing was copied there yet (run without --no-pull, or `device pull {media}`)")
+    else:
+        source = open_source(from_backup, from_folder, device, connection and connection.value)
+        try:
+            result = copy_from(source, media, messages, dry)
+        finally:
+            source.close()
+        report(result)
     if dry and not media.exists():
         typer.echo("The import is worked out once the files are copied: run without --dry-run, or `device pull` first and then this with --dry-run.", err=True)
         return

@@ -284,3 +284,109 @@ def test_on_a_terminal_the_last_files_path_is_not_left_below_the_summary(tmp_pat
     device_module.pull(source, tmp_path / "out", items, False, lambda text: terminal.write(text + "\n"))
     shown = screen(terminal.getvalue())
     assert len(shown) == 1 and shown[0].startswith("Copied 5 files"), shown
+
+
+R = device_module.Reachable
+MINE_USB, MINE_WIFI = R("A1", "usb", "Tom's iPhone", "iPhone17,3", "27.3"), R("A1", "wifi", "Tom's iPhone", "iPhone17,3", "27.3")
+HERS_USB, HERS_WIFI = R("B2", "usb", "Marissa's iPhone"), R("B2", "wifi", "Marissa's iPhone")
+
+
+def chooser(answer=None, go_on=False):
+    """choose and confirm for pick, which keep what they were asked."""
+    asked = []
+
+    def choose(why, options):
+        asked.append(("choose", why, list(options)))
+        if answer is None:
+            raise AssertionError("asked which, unexpectedly")
+        return options[answer]
+
+    def confirm(question):
+        asked.append(("confirm", question))
+        return go_on
+
+    return choose, confirm, asked
+
+
+def pick(devices, wanted=None, connection=None, answer=None, go_on=False):
+    choose, confirm, asked = chooser(answer, go_on)
+    return device_module.pick(devices, wanted, connection, choose, confirm), asked
+
+
+def test_one_device_is_read_over_usb_without_asking_even_when_it_is_on_wifi_too():
+    assert pick([MINE_USB]) == (MINE_USB, [])
+    assert pick([MINE_WIFI, MINE_USB]) == (MINE_USB, [])
+
+
+def test_several_devices_or_connections_are_chosen_from():
+    chosen, asked = pick([MINE_USB, HERS_USB, HERS_WIFI], answer=1)
+    assert chosen == HERS_USB and asked[0][0] == "choose" and asked[0][2] == [MINE_USB, HERS_USB, HERS_WIFI]
+    chosen, asked = pick([MINE_USB, HERS_WIFI], answer=1)  # one plugged in and another on Wi-Fi: two devices, so asked
+    assert chosen == HERS_WIFI and len(asked) == 1
+
+
+def test_device_and_connection_narrow_the_choice():
+    assert pick([MINE_USB, MINE_WIFI, HERS_USB], wanted="tom's iphone") == (MINE_USB, [])  # a name, any case
+    assert pick([MINE_USB, MINE_WIFI, HERS_USB], wanted="A1", connection="wifi") == (MINE_WIFI, [])  # a serial
+    assert pick([MINE_USB, HERS_WIFI], connection="wifi") == (HERS_WIFI, [])
+    chosen, asked = pick([MINE_USB, HERS_USB], connection="usb", answer=0)
+    assert chosen == MINE_USB and asked[0][0] == "choose"
+
+
+def test_a_device_reached_only_over_wifi_is_read_only_after_a_warning_unless_wifi_was_asked_for():
+    chosen, asked = pick([MINE_WIFI], go_on=True)
+    assert chosen == MINE_WIFI and asked[0][0] == "confirm" and "only over Wi-Fi, which is slower" in asked[0][1]
+    with pytest.raises(device_module.Unavailable) as stopped:
+        pick([MINE_WIFI], go_on=False)
+    assert "--connection wifi" in str(stopped.value)
+    assert pick([MINE_WIFI], connection="wifi") == (MINE_WIFI, [])  # asked for: no warning
+    chosen, asked = pick([MINE_WIFI, HERS_WIFI], answer=0)  # several, only over Wi-Fi: chosen from, with the warning
+    assert chosen == MINE_WIFI and "only over Wi-Fi" in asked[0][1]
+
+
+def test_what_cannot_be_reached_is_said():
+    for devices, wanted, connection, said in (([], None, None, "No iPhone or iPad can be reached"),
+                                              ([MINE_USB], "Nope", None, "No device named Nope"),
+                                              ([MINE_USB], None, "wifi", "cannot be reached over Wi-Fi")):
+        with pytest.raises(device_module.Unavailable) as stopped:
+            pick(devices, wanted, connection)
+        assert said in str(stopped.value)
+
+
+def test_without_a_terminal_the_choices_are_listed_and_nothing_is_read(monkeypatch):
+    monkeypatch.setattr(device_module.sys.stdin, "isatty", lambda: False, raising=False)
+    with pytest.raises(device_module.Unavailable) as stopped:
+        device_module.ask_which("More than one:", [MINE_USB, HERS_USB])
+    assert "1. Tom's iPhone (iPhone17,3, iOS 27.3) over USB   A1" in str(stopped.value) and "--device" in str(stopped.value)
+    assert device_module.ask_to_go_on("Only over Wi-Fi.\nGo on?") is False
+
+
+def test_a_device_that_does_not_answer_is_not_waited_on(monkeypatch):
+    import asyncio
+    monkeypatch.setattr(device_module, "CONNECT_SECONDS", 0.05)
+    with pytest.raises(device_module.Unavailable) as stopped:
+        asyncio.run(device_module.within_time(asyncio.sleep(5)))
+    assert "did not answer in 0.05 seconds" in str(stopped.value)
+
+
+def test_no_pull_imports_what_an_earlier_run_copied_without_reading_the_device(tmp_path, monkeypatch):
+    holder = tmp_path / "libraries"
+    holder.mkdir()
+    add_photos(make_library(holder, "photos-2019", 19607), [])
+    work = tmp_path / "work"
+    assert pull(work / "media", "--from-folder", make_media(tmp_path / "Media")).exit_code == 0
+    monkeypatch.setattr(device_module, "open_source", lambda *args: pytest.fail("the device was read"))
+    result = runner.invoke(app, ["photos", "device", "import", str(holder), "--split", "--work-dir", str(work), "--no-pull", "--dry-run", "--years", "2019"])
+    assert result.exit_code == 0, result.output
+    assert "== photos-2019" in result.output and "IMG_0003.JPG" in result.output
+    empty = runner.invoke(app, ["photos", "device", "import", str(holder), "--split", "--work-dir", str(tmp_path / "none"), "--no-pull", "--dry-run"])
+    assert empty.exit_code == 2 and "nothing was copied there yet" in " ".join(empty.output.replace("│", " ").split())
+    mixed = runner.invoke(app, ["photos", "device", "import", str(holder), "--work-dir", str(work), "--no-pull", "--device", "X"])
+    assert mixed.exit_code == 2
+
+
+def test_at_a_terminal_a_number_is_asked_for_until_one_of_the_choices_is_given(monkeypatch):
+    answers = iter(["9", "two", "2"])
+    monkeypatch.setattr(device_module.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(device_module.typer, "prompt", lambda text, err: next(answers))
+    assert device_module.ask_which("More than one:", [MINE_USB, HERS_USB]) == HERS_USB
