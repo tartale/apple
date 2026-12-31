@@ -43,6 +43,8 @@ ROLL_FOLDERS = ("DCIM/", "PhotoData/CPLAssets/")  # where a device keeps its own
 DATABASE = "PhotoData/Photos.sqlite"
 ATTACHMENTS = "Library/SMS/Attachments/"
 MANIFEST = "pulled.csv"  # kind,key,source,target
+BACKUP_FOLDER = "messages-backup"  # in the folder pulled into, the backup made of what Messages received
+MADE_HERE = ".made-by-apple"  # in a --work-dir that device import made, so that a later run knows it may take it away
 PASSWORD_VARIABLE = "APPLE_PHOTOS_BACKUP_PASSWORD"
 CHUNK = 4 << 20
 
@@ -415,6 +417,7 @@ def read_database(source: Source, scratch: Path) -> Path:
 
 
 class Pulled(NamedTuple):
+    """What a pull came to: how many files it copied and found there already, what failed, and the bytes copied."""
     copied: int
     present: int
     failed: List[str]
@@ -597,7 +600,7 @@ def copy_from(source: Source, destination: Path, messages: bool, dry: bool, keep
                 say("What Messages received is backed up and copied only in a real run")
             else:
                 try:
-                    received = BackupSource(make_backup(source.device, destination / "messages-backup", say))
+                    received = BackupSource(make_backup(source.device, destination / BACKUP_FOLDER, say))
                 except Unavailable as error:
                     say(str(error))
                     raise typer.Exit(1)
@@ -706,7 +709,7 @@ def import_command(
     device: Optional[str] = SourceOptions["device"],
     connection: Optional[Connection] = SourceOptions["connection"],
     messages: bool = SourceOptions["messages"],
-    cleanup: bool = typer.Option(True, "--cleanup/--no-cleanup", help="When every file copied went into its library with no error, delete what was copied (--work-dir's media/, and the folder itself when that leaves it empty). After an error, or with a year that has no library, it is kept, so a rerun goes on from it."),
+    cleanup: bool = typer.Option(True, "--cleanup/--no-cleanup", help="When every file copied went into its library with no error, delete what device import made, in this run or an earlier one, and nothing else: the files it copied into --work-dir's media/, and --work-dir if it made it and nothing else is left in it. After an error, or with a year that has no library, it is kept, so a rerun goes on from it."),
     no_pull: bool = typer.Option(False, "--no-pull", help="Import what an earlier run copied into --work-dir, without reading the device again (it need not be plugged in). Not with the options that say where to copy from."),
     diff_mode: str = typer.Option("content=identical,filename=ignore", "--diff-mode", help="How a photo the library has is told (see `diff --help`). By default the same bytes, whatever its name: a library made from the device before may have them under another name, and Photos gives a date a second or an hour off."),
     batch_size: str = typer.Option("500", help="As for `import`."),
@@ -727,6 +730,9 @@ def import_command(
         raise typer.BadParameter("--no-pull imports what is already in --work-dir: --from-backup, --from-folder, --device, --connection and --messages say where to copy from")
     libraries = split_libraries(destination) if split else {"": find_library(destination)}
     media = work_dir.expanduser() / "media"
+    if not dry and not work_dir.expanduser().exists():  # made here, so the cleanup may take it away again (this run's, or a rerun's)
+        work_dir.expanduser().mkdir(parents=True)
+        (work_dir.expanduser() / MADE_HERE).write_text("made by ./apple photos device import; deleted with this folder once all it copied is imported\n")
     if no_pull:
         if not media.is_dir():
             raise typer.BadParameter(f"{media} does not exist: nothing was copied there yet (run without --no-pull, or `device pull {media}`)")
@@ -775,11 +781,28 @@ def import_command(
 
 
 def clean_up(work_dir: Path, media: Path) -> None:
-    """Deletes what device import copied (media/, and in it the backup made for Messages), and work_dir too when that leaves it empty;
-    nothing else in work_dir is touched."""
-    shutil.rmtree(media)
-    try:
-        work_dir.rmdir()  # only when empty
-    except OSError:
-        pass
-    typer.echo(f"Everything copied is in its library: deleted {media}", err=True)
+    """Deletes what device import made, in this run or an earlier one, and nothing else: the files pulled.csv says it copied into media/,
+    the record itself, the backup it made for Messages, and the folders that leaves empty (media/ among them); and work_dir when it
+    made it (MADE_HERE says so) and nothing else is left in it. A file of someone else's in either keeps its folder."""
+    copied = []
+    if (media / MANIFEST).exists():
+        with open(media / MANIFEST, newline="", encoding="utf-8") as handle:
+            copied = [media / row["target"] for row in csv.DictReader(handle)]
+    gone = 0
+    folders = {media}
+    for path in copied:
+        if path.is_file():
+            path.unlink()
+            gone += 1
+        folders.update(parent for parent in path.parents if media in parent.parents)
+    (media / MANIFEST).unlink(missing_ok=True)
+    shutil.rmtree(media / BACKUP_FOLDER, ignore_errors=True)
+    for folder in sorted(folders, key=lambda folder: len(folder.parts), reverse=True):
+        try:
+            folder.rmdir()  # only when empty
+        except OSError:
+            pass
+    if (work_dir / MADE_HERE).exists() and set(os.listdir(work_dir)) == {MADE_HERE}:
+        (work_dir / MADE_HERE).unlink()
+        work_dir.rmdir()
+    typer.echo(f"Everything copied is in its library: deleted the {gone:,} files copied into {media}" + (f", and {work_dir}" if not work_dir.exists() else ""), err=True)

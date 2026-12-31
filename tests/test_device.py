@@ -491,5 +491,30 @@ def test_the_copy_is_kept_with_no_cleanup_after_an_error_and_for_a_year_with_no_
     said = " ".join(partly.output.split())
     assert partly.exit_code == 0 and "is kept: it holds what was not imported, photos of 2018 (no library), videos of 2019 (no library)" in said
     assert (tmp_path / "split" / "media").is_dir()
-    done = device_import("Source", "--work-dir", tmp_path / "mine", "--no-pull")  # what --no-cleanup kept, imported again: deleted, the rest left
-    assert done.exit_code == 0 and not (tmp_path / "mine" / "media").exists() and (tmp_path / "mine" / "notes.txt").exists()
+    done = device_import("Source", "--work-dir", tmp_path / "mine", "--no-pull")  # what the earlier run copied, imported now: deleted
+    assert done.exit_code == 0 and not (tmp_path / "mine" / "media").exists()
+    assert sorted(path.name for path in (tmp_path / "mine").iterdir()) == ["notes.txt"]  # a folder of the user's: it and the rest stay
+
+
+def test_the_cleanup_takes_what_the_tool_made_in_any_run_and_nothing_else(tmp_path, mac, monkeypatch, photos_imports):
+    calls, open_in_photos = photos_imports
+    add_photos(mac.libraries["Source"], [])
+    open_in_photos(mac.libraries["Source"])
+    mine = tmp_path / "mine"
+    mine.mkdir()  # a work folder that was there: it stays, even empty
+    assert device_import("Source", "--work-dir", mine, "--from-folder", make_media(tmp_path / "Media")).exit_code == 0
+    assert mine.is_dir() and list(mine.iterdir()) == []
+    work = tmp_path / "work"  # made by a run that failed: a rerun that succeeds takes it all away
+    monkeypatch.setenv("FAIL", "true")
+    assert device_import("Source", "--work-dir", work, "--from-folder", make_media(tmp_path / "Old", ASSETS[:1])).exit_code == 1
+    monkeypatch.delenv("FAIL")
+    assert (work / "media" / "camera-roll" / "2018" / "IMG_0001.HEIC").exists()
+    rerun = device_import("Source", "--work-dir", work, "--from-folder", make_media(tmp_path / "New", ASSETS[5:]))
+    assert rerun.exit_code == 0, rerun.output
+    assert not work.exists() and "deleted the 4 files copied" in " ".join(rerun.output.split())  # the first run's two as well as its own
+    kept = tmp_path / "kept"  # one the tool made, with a file of the user's put in it: only the tool's files go
+    assert device_import("Source", "--work-dir", kept, "--from-folder", make_media(tmp_path / "Third", ASSETS[:1]), "--no-cleanup").exit_code == 0
+    (kept / "media" / "camera-roll" / "2018" / "mine.txt").write_text("the user's")
+    assert device_import("Source", "--work-dir", kept, "--no-pull").exit_code == 0
+    left = sorted(path.relative_to(kept).as_posix() for path in kept.rglob("*") if path.is_file())
+    assert left == [".made-by-apple", "media/camera-roll/2018/mine.txt"]
