@@ -407,23 +407,56 @@ def test_the_devices_are_asked_for_again_when_none_is_reported_at_first():
     assert asyncio.run(device_module.keep_looking(nothing, seconds=0.05, pause=0.01)) == []  # none: given up after a while
 
 
-def test_only_what_the_libraries_do_not_clearly_hold_is_copied_for_an_import(tmp_path):
-    holder = tmp_path / "libraries"
-    holder.mkdir()
-    add_photos(make_library(holder, "photos-2018", 19607), [("2018-06-01 13:00:00", 10, "IMG_0001.HEIC")])  # its name and size, an hour off
-    add_photos(make_library(holder, "photos-2020", 19607), [("2019-03-01 08:00:01", 11, "45AC4264-F03A.JPG")])  # under an id, a second off, and in the next year's library
-    add_photos(make_library(holder, "videos-2019", 19607), [("2019-06-02 08:00:00", 7, "other.mov")])  # only the size: a day later, another name
-    add_photos(make_library(holder, "photos-2019", 19607), [("2019-07-01 08:00:00", 999, "IMG_0003.JPG")])  # its name and time, another size: another photo
-    media = make_media(tmp_path / "Media")
+def keep_for(holder: Path, media: Path, split: bool = True, first=None, last=None):
     source = device_module.FolderSource(media)
     said = []
     with device_module.local_scratch() as scratch:
         items, _ = device_module.roll_items(device_module.read_database(source, Path(scratch)), source)
-    keep = device_module.not_held(sorted(holder.glob("*.photoslibrary")), said.append)(items, source)
-    assert [item.name for item in keep] == ["IMG_0006.MOV", "IMG_0003.JPG"] and keep[1].key == "U7"  # the video, settled by the import; and what no library has
-    assert "2 of them the libraries hold already" in said[-1] and "2 to copy" in said[-1]
+    libraries = {path.stem: path for path in sorted(holder.glob("*.photoslibrary"))}
+    return device_module.not_held(libraries, split, first, last, said.append)(items, source), said, source
+
+
+def test_only_what_the_photo_s_own_library_does_not_clearly_hold_is_copied_for_an_import(tmp_path):
+    holder = tmp_path / "libraries"
+    holder.mkdir()
+    add_photos(make_library(holder, "photos-2018", 19607), [("2018-06-01 13:00:00", 10, "IMG_0001.HEIC")])  # its name and size, an hour off
+    add_photos(make_library(holder, "photos-2019", 19607), [("2019-03-01 08:00:01", 11, "45AC4264-F03A.JPG"),  # under an id, a second off
+                                                           ("2019-07-01 08:00:00", 999, "IMG_0003.JPG")])  # its name and time, another size: another photo
+    add_photos(make_library(holder, "videos-2019", 19607), [("2019-06-02 08:00:00", 7, "other.mov")])  # only the size: a day later, another name
+    add_photos(make_library(holder, "videos-2026", 19607), [("2019-06-01 08:00:00", 7, "IMG_0006.MOV")])  # the very video, but filed in another year
+    keep, said, source = keep_for(holder, make_media(tmp_path / "Media"))
+    assert [item.name for item in keep] == ["IMG_0006.MOV", "IMG_0003.JPG"] and keep[1].key == "U7"  # the video goes where it belongs; what no library has
+    assert "2 of them the libraries they go into hold already" in said[-1] and "2 to copy" in said[-1]
     device_module.pull(source, tmp_path / "out", keep, False, said.append)
     assert sorted(tree(tmp_path / "out")) == ["camera-roll/2019/IMG_0003.JPG", "camera-roll/2019/IMG_0006.MOV"]  # no Live Photo video without its photo
+
+
+def test_near_the_end_of_a_year_the_next_year_s_library_counts_too(tmp_path):
+    holder = tmp_path / "libraries"
+    holder.mkdir()
+    eve = ("U1", "DCIM/100APPLE", "IMG_0001.JPG", "IMG_0001.JPG", "2018-12-31 23:30:00", False, False, True, b"new year's eve")
+    june = ("U2", "DCIM/100APPLE", "IMG_0002.JPG", "IMG_0002.JPG", "2018-06-01 12:00:00", False, False, True, b"in june")
+    add_photos(make_library(holder, "photos-2019", 19607), [("2018-12-31 23:30:00", 14, "IMG_0001.JPG"), ("2018-06-01 12:00:00", 7, "IMG_0002.JPG")])
+    keep, _, _ = keep_for(holder, make_media(tmp_path / "Media", [eve, june]))
+    assert [item.name for item in keep] == ["IMG_0002.JPG"]  # June is nowhere near the end of the year: 2019's copy is a stray
+
+
+def test_years_are_chosen_before_anything_is_copied(tmp_path):
+    holder = tmp_path / "libraries"
+    holder.mkdir()
+    keep, said, _ = keep_for(holder, make_media(tmp_path / "Media"), first=device_module.datetime(2019, 1, 1), last=device_module.datetime(2019, 12, 31))
+    assert sorted(item.name for item in keep) == ["IMG_0003.JPG", "IMG_0003.JPG", "IMG_0006.MOV"]  # not the 2018 Live Photo
+    assert "1 of them are of other years than --years: not copied" in said[0]
+
+
+def test_a_stray_file_named_like_a_library_is_not_taken_for_one(tmp_path):
+    from apple.photos.stage import split_libraries
+    holder = tmp_path / "libraries"
+    holder.mkdir()
+    make_library(holder, "photos-2019", 19607)
+    (holder / "ipad-5.photoslibrary").write_bytes(b"")  # what was left of a library deleted from PowerPhotos
+    (holder / "old.photoslibrary").mkdir()  # a library half deleted: no database
+    assert sorted(split_libraries(str(holder))) == ["photos-2019"]
 
 
 def test_device_import_copies_only_what_the_libraries_lack(tmp_path):
@@ -433,7 +466,7 @@ def test_device_import_copies_only_what_the_libraries_lack(tmp_path):
         add_photos(make_library(holder, name, 19607), [("2018-06-01 12:00:00", 10, "IMG_0001.HEIC")] if name == "photos-2018" else [])
     result = runner.invoke(app, ["photos", "device", "import", str(holder), "--split", "--work-dir", str(tmp_path / "work"), "--from-folder", str(make_media(tmp_path / "Media")), "--dry-run"])
     said = " ".join(result.output.split())
-    assert "1 of them the libraries hold already" in said and "3 to copy" in said and "Would copy 3 files" in said
+    assert "1 of them the libraries they go into hold already" in said and "3 to copy" in said and "Would copy 3 files" in said
 
 
 @pytest.fixture
@@ -541,3 +574,22 @@ def test_an_empty_recording_is_not_kept(tmp_path):
     said = " ".join(result.output.split())
     assert result.exit_code == 0 and "1 empty video (a recording that failed: no picture in it), not kept: DCIM/101APPLE/IMG_0008.MOV" in said
     assert sorted(tree(tmp_path / "out")) == ["camera-roll/2019/IMG_0006.MOV"] and "Copied 1 files" in said
+
+
+def test_a_photo_is_filed_and_dated_by_its_own_date_as_photos_will_date_it(tmp_path):
+    from exif_files import jpeg_taken, video
+    media = tmp_path / "Media"
+    edited = ("U1", "DCIM/100APPLE", "IMG_0001.JPG", "IMG_0001.JPG", "2021-11-20 12:00:00", False, False, True, b"")  # the date was changed on the device
+    clip = ("U2", "DCIM/100APPLE", "IMG_0002.MOV", "IMG_0002.MOV", "2021-11-20 12:00:00", False, False, True, video(0, "2023-02-24T00:00:37+0000"))
+    plain = ("U3", "DCIM/100APPLE", "IMG_0003.MOV", "IMG_0003.MOV", "2019-06-01 08:00:00", False, False, True, video(0))  # no date of its own
+    make_media(media, [edited, clip, plain])
+    jpeg_taken(media / "DCIM/100APPLE/IMG_0001.JPG", "2020:05:26 17:46:29", 0, offset="+00:00")
+    result = pull(tmp_path / "out", "--from-folder", media)
+    assert result.exit_code == 0, result.output
+    assert sorted(tree(tmp_path / "out")) == ["camera-roll/2019/IMG_0003.MOV", "camera-roll/2020/IMG_0001.JPG", "camera-roll/2023/IMG_0002.MOV"]
+    assert int(os.stat(tmp_path / "out/camera-roll/2020/IMG_0001.JPG").st_mtime) == unix("2020-05-26 17:46:29")
+    assert int(os.stat(tmp_path / "out/camera-roll/2023/IMG_0002.MOV").st_mtime) == unix("2023-02-24 00:00:37")
+    assert int(os.stat(tmp_path / "out/camera-roll/2019/IMG_0003.MOV").st_mtime) == unix("2019-06-01 08:00:00")  # the device's date
+    assert not (tmp_path / "out" / ".incoming").exists()
+    again = pull(tmp_path / "out", "--from-folder", media)  # a rerun finds them where they were filed
+    assert again.exit_code == 0 and "3 were there already" in again.output and "Copied 0 files" in again.output

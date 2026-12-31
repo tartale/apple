@@ -438,8 +438,18 @@ class Pulled(NamedTuple):
     size: int
 
 
+def own_date(path: Path) -> Optional[float]:
+    """When the file says it was taken (its EXIF, or a video's own date), in unix seconds, or None: the date Photos gives it on import,
+    whatever date the device's database has (a date adjusted on the device is not in the file, and Photos does not see it)."""
+    found = exif.capture_time(path)
+    text = exif.utc_of(*found) if found else None
+    return calendar.timegm(time.strptime(text, "%Y-%m-%d %H:%M:%S")) if text else None
+
+
 def pull(source: Source, destination: Path, items: List[Item], dry: bool, say: Callable[[str], None]) -> Pulled:
-    """Copies the items into destination (see the module), each with its Live Photo video; one already there with its size is left."""
+    """Copies the items into destination (see the module), each with its Live Photo video; one already there with its size is left.
+    A photo is filed under the year, and given the time, that Photos will give it: its own date when the file has one, else the
+    device's. So it is copied first (into .incoming/), and named and filed once that is known."""
     manifest = destination / MANIFEST
     known: Dict[Tuple[str, str], str] = {}  # (kind, key) -> the target it was given
     if manifest.exists():
@@ -453,73 +463,99 @@ def pull(source: Source, destination: Path, items: List[Item], dry: bool, say: C
     empty: List[str] = []
     writer = None
     handle = None
+    incoming = destination / ".incoming"
     if not dry:
-        destination.mkdir(parents=True, exist_ok=True)
+        incoming.mkdir(parents=True, exist_ok=True)
         fresh = not manifest.exists()
         handle = open(manifest, "a", newline="", encoding="utf-8")
         writer = csv.writer(handle)
         if fresh:
             writer.writerow(["kind", "key", "source", "target"])
+
+    def expected_size(path: str) -> Optional[int]:
+        return source.size(path) if path and not path.startswith(ATTACHMENTS) else source.where("MediaDomain", path)[1]
+
+    def fetch(path: str, target: Path, expected: Optional[int]) -> int:
+        """Copies a file of the source to target, through a .part file, checking its size; returns the bytes copied."""
+        part = target.with_name(target.name + ".part")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source.copy(path, part) if not path.startswith(ATTACHMENTS) else source.copy(path, part, domain="MediaDomain")
+        written = part.stat().st_size
+        if expected is not None and written != expected:
+            part.unlink()
+            raise OSError(f"the copy has {written:,} bytes, the source {expected:,}")
+        os.replace(part, target)
+        return written
+
+    def name_for(item: Item, at: int, name: str, year: str, first: Optional[str]) -> str:
+        """The target of a part of the item (0 the photo, 1 its video): kept from an earlier run, or made free in the year's folder."""
+        key = (item.kind, item.key + ("" if at == 0 else "#video"))
+        if key in known:
+            return known[key]
+        stem, ending = os.path.splitext(name)
+        if first:  # the video goes with its photo's name
+            stem = os.path.splitext(posixpath.basename(first))[0]
+        target, count = f"{item.kind}/{year}/{stem}{ending}", 1
+        while target.lower() in taken_names:
+            count += 1
+            target = f"{item.kind}/{year}/{stem}-{count}{ending}"
+        taken_names.add(target.lower())
+        known[key] = target
+        if writer:
+            writer.writerow([key[0], key[1], item.path if at == 0 else item.video, target])
+        return target
+
     try:
         for number, item in enumerate(items, 1):
             progress.update(f"Copying {number:,}/{len(items):,} ({copied:,} copied, {moved / 1e9:.1f} GB)", always=True, detail=item.path)
             parts = [(item.path, item.name)] + ([(item.video, os.path.splitext(item.name)[0] + os.path.splitext(item.video)[1])] if item.video else [])
-            year = time.strftime("%Y", time.gmtime(item.taken)) if item.taken else "undated"
-            targets = []
-            for at, (path, name) in enumerate(parts):
-                key = (item.kind, item.key + ("" if at == 0 else "#video"))
-                if key in known:
-                    targets.append(known[key])
-                    continue
-                stem, ending = os.path.splitext(name)
-                suffix = ""
-                if at == 1 and targets:  # the video goes with its photo's name
-                    stem, suffix = os.path.splitext(posixpath.basename(targets[0]))[0], ""
-                count = 1
-                while f"{item.kind}/{year}/{stem}{suffix}{ending}".lower() in taken_names:
-                    count += 1
-                    suffix = f"-{count}"
-                target = f"{item.kind}/{year}/{stem}{suffix}{ending}"
-                taken_names.add(target.lower())
-                known[key] = target
-                targets.append(target)
-                if writer:
-                    writer.writerow([key[0], key[1], path, target])
-            for at, ((path, _), target) in enumerate(zip(parts, targets)):
-                expected = written = None
-                try:
-                    expected = source.size(path) if item.kind == "camera-roll" else source.where("MediaDomain", path)[1]
-                    out = destination / target
-                    if out.exists() and expected is not None and out.stat().st_size == expected:
-                        present += 1
+            try:
+                expected = expected_size(item.path)
+                earlier = known.get((item.kind, item.key))
+                if earlier and (destination / earlier).exists() and expected is not None and (destination / earlier).stat().st_size == expected:
+                    present += 1
+                    when, first = None, earlier  # copied by an earlier run, dated then
+                else:
+                    when = item.taken
+                    if not dry:
+                        held = incoming / f"{item.key.replace('/', '_')}{os.path.splitext(item.name)[1]}"
+                        moved += fetch(item.path, held, expected)
+                        if exif.is_empty_video(held):  # a recording that failed: Photos refuses it
+                            held.unlink()
+                            empty.append(item.path)
+                            continue
+                        when = own_date(held) or item.taken
                     else:
-                        if not dry:
-                            out.parent.mkdir(parents=True, exist_ok=True)
-                            part = out.with_name(out.name + ".part")
-                            if item.kind == "camera-roll":
-                                source.copy(path, part)
-                            else:
-                                source.copy(path, part, domain="MediaDomain")
-                            written = part.stat().st_size
-                            if expected is not None and written != expected:
-                                part.unlink()
-                                raise OSError(f"the copy has {written:,} bytes, the source {expected:,}")
-                            os.replace(part, out)
-                            if at == 0 and exif.is_empty_video(out):  # a recording that failed: Photos refuses it
-                                out.unlink()
-                                empty.append(path)
-                                break
-                        copied += 1
-                        moved += expected or written or 0
-                    if not dry and item.taken:
-                        os.utime(out, (item.taken, item.taken))
-                except Exception as error:
-                    failed.append(f"{path}: {error}")
+                        moved += expected or 0
+                    year = time.strftime("%Y", time.gmtime(when)) if when else "undated"
+                    first = name_for(item, 0, item.name, year, None)
+                    if not dry:
+                        (destination / first).parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(held, destination / first)
+                    copied += 1
+                for at, (path, name) in enumerate(parts[1:], 1):
+                    target = name_for(item, at, name, posixpath.basename(posixpath.dirname(first)), first)
+                    out, size = destination / target, expected_size(path)
+                    if out.exists() and size is not None and out.stat().st_size == size:
+                        present += 1
+                        continue
+                    if not dry:
+                        moved += fetch(path, out, size)
+                    else:
+                        moved += size or 0
+                    copied += 1
+                if not dry and when:
+                    for target in [first] + [known.get((item.kind, item.key + "#video"))] * bool(item.video):
+                        if target and (destination / target).exists():
+                            os.utime(destination / target, (when, when))
+            except Exception as error:
+                failed.append(f"{item.path}: {error}")
             if handle and number % 50 == 0:
                 handle.flush()
     finally:
         if handle:
             handle.close()
+        shutil.rmtree(incoming, ignore_errors=True)
     progress.clear()  # its second line, the path of the last file, would be left below what is said next
     if empty:
         say(f"{len(empty):,} empty video{'' if len(empty) == 1 else 's'} (a recording that failed: no picture in it), not kept:\n" + "\n".join(f"  {path}" for path in empty))
@@ -641,35 +677,58 @@ def copy_from(source: Source, destination: Path, messages: bool, dry: bool, keep
 SAME_MOMENT = 2  # seconds: a library's date and the device's for the same photo, which the library rounds, differ by less
 
 
-def not_held(libraries: List[Path], say: Callable[[str], None]) -> Callable[[List[Item], Source], List[Item]]:
-    """What of the items to copy the libraries do not clearly hold already, so that only that is copied. A photo is held when a library
-    (any of them: one near the end of a year can be filed in the next) has a file of the very same size with the photo's name or its
-    time to the second. One of that size at another time or with another name is copied all the same, and the import, which compares
-    the bytes, settles it; nothing is left out on a guess. A Live Photo's video goes with its photo."""
+def not_held(libraries: Dict[str, Path], split: bool, first: Optional[datetime], last: Optional[datetime],
+             say: Callable[[str], None]) -> Callable[[List[Item], Source], List[Item]]:
+    """What of the items to copy for an import: those of the years asked for (first and last, None for any) that the library they go
+    into does not clearly hold already. That is the one library, or with split the photos-YEAR or videos-YEAR one of the photo's
+    year, and the one next door too for a photo within a day of the year's ends (the databases keep UTC dates, PowerPhotos files by
+    local date): a copy filed in another year does not count, so the photo goes where it belongs and `split --fix` can take the stray
+    away. Held is a file of the very same size with the photo's name or its time to the second; one of that size at another time or
+    with another name is copied all the same, and the import, which compares the bytes, settles it, so nothing is left out on a guess.
+    A Live Photo's video goes with its photo."""
 
     def keep(items: List[Item], source: Source) -> List[Item]:
-        by_size: Dict[str, List[Tuple[float, str]]] = {}
+        years = [item for item in items if not (first or last) or (item.taken is not None and (first or datetime.min).year <= time.gmtime(item.taken).tm_year <= (last or datetime.max).year)]
+        if len(years) < len(items):
+            say(f"{len(items) - len(years):,} of them are of other years than --years: not copied")
+        read: Dict[str, Dict[str, List[Tuple[float, str]]]] = {}
         progress = Progress()
-        for number, library in enumerate(libraries, 1):
-            progress.update(f"Reading what the libraries hold: {number}/{len(libraries)}", always=True, detail=library.name)
-            try:
-                held = pp.library_photos(library)
-            except pp.PowerPhotosError as error:
-                progress.clear()
-                say(f"{library.name} cannot be read, so what it holds is copied again: {error}")
-                continue
-            for when, size, name in held.visible + held.hidden + held.trashed:
-                by_size.setdefault(size, []).append((calendar.timegm(time.strptime(when, "%Y-%m-%d %H:%M:%S")), name.lower()))
-        progress.clear()
+
+        def held_by(name: str) -> Dict[str, List[Tuple[float, str]]]:
+            """What the library holds, by file size: (its time, its name) of each photo; read once, and empty for one not there."""
+            if name not in read:
+                read[name] = {}
+                if name in libraries:
+                    progress.update(f"Reading what the libraries hold: {len(read)}", always=True, detail=libraries[name].name)
+                    try:
+                        held = pp.library_photos(libraries[name])
+                    except pp.PowerPhotosError as error:
+                        progress.clear()
+                        say(f"{libraries[name].name} cannot be read, so what it holds is copied again: {error}")
+                        return read[name]
+                    for when, size, file_name in held.visible + held.hidden + held.trashed:
+                        read[name].setdefault(size, []).append((calendar.timegm(time.strptime(when, "%Y-%m-%d %H:%M:%S")), file_name.lower()))
+            return read[name]
+
+        def homes(item: Item) -> List[str]:
+            if not split:
+                return [""]
+            if item.taken is None:
+                return []
+            kind, year = pp.media_of(item.name) or "photos", time.gmtime(item.taken).tm_year
+            near = [year] + [year - 1] * (time.gmtime(item.taken - 86400).tm_year < year) + [year + 1] * (time.gmtime(item.taken + 86400).tm_year > year)
+            return [f"{kind}-{other}" for other in near]
+
         wanted, there = [], 0
-        for item in items:
+        for item in years:
             size = item.size if item.size is not None else (source.size(item.path) if item.kind == "camera-roll" else None)
-            same = by_size.get(str(size), []) if size else []
+            same = [entry for home in homes(item) for entry in held_by(home).get(str(size), [])] if size else []
             if any(name == item.name.lower() or (item.taken is not None and abs(when - item.taken) <= SAME_MOMENT) for when, name in same):
                 there += 1
             else:
                 wanted.append(item)
-        say(f"{there:,} of them the libraries hold already (a file of the same size, and name or time): not copied; {len(wanted):,} to copy")
+        progress.clear()
+        say(f"{there:,} of them the libraries they go into hold already (a file of the same size, and name or time): not copied; {len(wanted):,} to copy")
         return wanted
 
     return keep
@@ -760,7 +819,7 @@ def import_command(
     else:
         source = open_source(from_backup, from_folder, device, connection and connection.value)
         try:
-            result = copy_from(source, media, messages, dry, not_held(sorted(set(libraries.values())), lambda text: typer.echo(text, err=True)))
+            result = copy_from(source, media, messages, dry, not_held(libraries, split, first, last, lambda text: typer.echo(text, err=True)))
         finally:
             source.close()
         report(result)
