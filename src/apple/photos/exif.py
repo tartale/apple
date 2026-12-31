@@ -26,6 +26,8 @@ EXIF_IFD, DATE_TIME, DATE_TIME_ORIGINAL, DATE_TIME_DIGITIZED = 0x8769, 0x0132, 0
 OFFSET_ORIGINAL, OFFSET_DIGITIZED = 0x9011, 0x9012
 PNG = b"\x89PNG\r\n\x1a\n"
 XMP_DATES = (b"exif:DateTimeOriginal", b"photoshop:DateCreated", b"xmp:CreateDate")  # the one to take first
+EMPTY_VIDEO = 4096  # bytes of media data under which a video holds no picture: a recording that failed leaves a few; a real one has tens of KB
+QUICKTIME_BOXES = (b"ftyp", b"wide", b"mdat", b"moov", b"free", b"skip")  # what a QuickTime or MP4 file can start with
 QUICKTIME_EPOCH = datetime(1904, 1, 1, tzinfo=timezone.utc)  # what a movie header counts its seconds from
 CREATION_DATE = b"com.apple.quicktime.creationdate"
 SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}
@@ -111,6 +113,22 @@ def png_time(path: Path) -> Optional[Tuple[str, str]]:
     except (OSError, struct.error, zlib.error):
         pass
     return from_xmp
+
+
+def is_empty_video(path: Path) -> bool:
+    """Whether a QuickTime or MP4 video holds no picture: less than EMPTY_VIDEO bytes in its media data (all of its mdat boxes, as a
+    fragmented MP4 has several). Photos refuses such a file as an unrecognized format. Its length is not what tells: a real clip can
+    be a frame or two long, and a fragmented MP4 says its length is 0. Any other file, an AVI or an MPEG one, is not empty."""
+    if pp.media_of(Path(path).name) != "videos":
+        return False
+    try:
+        with open(path, "rb") as handle:
+            end = os.fstat(handle.fileno()).st_size
+            if handle.read(8)[4:8] not in QUICKTIME_BOXES:
+                return False
+            return sum(stop - start for kind, start, stop in boxes(handle, 0, end) if kind == b"mdat") < EMPTY_VIDEO
+    except (OSError, struct.error):
+        return False
 
 
 def boxes(handle: BinaryIO, start: int, end: int) -> Iterator[Tuple[bytes, int, int]]:

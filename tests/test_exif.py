@@ -218,3 +218,20 @@ def test_a_file_an_earlier_version_found_no_date_in_is_read_again_once(tmp_path,
     assert ("2018-06-01 14:00:00", str(path.stat().st_size), "a.png") in folder_photos(path.parent, exif=True).visible
     monkeypatch.setattr(exif, "capture_time", lambda file: pytest.fail(f"{file} was opened again"))
     assert sorted(key[0] for key in folder_photos(path.parent, exif=True).visible) == ["2018-06-01 14:00:00", "2024-05-05 00:00:00"]
+
+
+def test_a_video_with_no_picture_in_it_is_told_from_a_short_or_fragmented_one(tmp_path):
+    from exif_files import box
+    cases = {
+        "failed.MOV": (video(0, media=10), True),  # what a recording that failed leaves: Photos refuses it
+        "one-frame.MOV": (video(0, media=40000), False),  # a frame or two, but a picture
+        "fragmented.mp4": (box(b"ftyp", b"isom") + box(b"moov", b"") + b"".join(box(b"moof", b"") + box(b"mdat", b"\0" * 3000) for _ in range(3)), False),  # says it lasts 0
+        "nothing.mp4": (box(b"ftyp", b"isom") + box(b"moov", b""), True),
+        "old.avi": (b"RIFF\0\0\0\0AVI LIST", False),
+        "vcd.mpg": (b"\0\0\1\xba" + b"\0" * 100, False),
+        "photo.jpg": (b"\xff\xd8\xff\xd9", False),
+    }
+    for name, (content, empty) in cases.items():
+        (tmp_path / name).write_bytes(content)
+        assert exif.is_empty_video(tmp_path / name) is empty, name
+    assert exif.is_empty_video(tmp_path / "missing.mov") is False

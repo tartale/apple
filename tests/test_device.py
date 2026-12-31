@@ -532,3 +532,12 @@ def test_a_backup_another_tool_decrypted_is_read_without_a_password(tmp_path):
     result = pull(tmp_path / "out", "--from-backup", backup)
     assert result.exit_code == 0, result.output
     assert "camera-roll/2019/IMG_0003.JPG" in tree(tmp_path / "out")
+
+
+def test_an_empty_recording_is_not_kept(tmp_path):
+    from exif_files import video
+    assets = ASSETS[5:6] + [("U8", "DCIM/101APPLE", "IMG_0008.MOV", "IMG_0008.MOV", "2019-08-01 08:00:00", False, False, True, video(0, media=10))]
+    result = pull(tmp_path / "out", "--from-folder", make_media(tmp_path / "Media", assets))
+    said = " ".join(result.output.split())
+    assert result.exit_code == 0 and "1 empty video (a recording that failed: no picture in it), not kept: DCIM/101APPLE/IMG_0008.MOV" in said
+    assert sorted(tree(tmp_path / "out")) == ["camera-roll/2019/IMG_0006.MOV"] and "Copied 1 files" in said

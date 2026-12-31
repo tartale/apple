@@ -35,6 +35,7 @@ from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 import typer
 
+from apple.photos import exif
 from apple.photos import powerphotos as pp
 from apple.photos.progress import Progress, duration
 
@@ -449,6 +450,7 @@ def pull(source: Source, destination: Path, items: List[Item], dry: bool, say: C
     progress, started = Progress(), time.monotonic()
     copied = present = moved = 0
     failed: List[str] = []
+    empty: List[str] = []
     writer = None
     handle = None
     if not dry:
@@ -483,7 +485,7 @@ def pull(source: Source, destination: Path, items: List[Item], dry: bool, say: C
                 targets.append(target)
                 if writer:
                     writer.writerow([key[0], key[1], path, target])
-            for (path, _), target in zip(parts, targets):
+            for at, ((path, _), target) in enumerate(zip(parts, targets)):
                 expected = written = None
                 try:
                     expected = source.size(path) if item.kind == "camera-roll" else source.where("MediaDomain", path)[1]
@@ -503,6 +505,10 @@ def pull(source: Source, destination: Path, items: List[Item], dry: bool, say: C
                                 part.unlink()
                                 raise OSError(f"the copy has {written:,} bytes, the source {expected:,}")
                             os.replace(part, out)
+                            if at == 0 and exif.is_empty_video(out):  # a recording that failed: Photos refuses it
+                                out.unlink()
+                                empty.append(path)
+                                break
                         copied += 1
                         moved += expected or written or 0
                     if not dry and item.taken:
@@ -515,6 +521,8 @@ def pull(source: Source, destination: Path, items: List[Item], dry: bool, say: C
         if handle:
             handle.close()
     progress.clear()  # its second line, the path of the last file, would be left below what is said next
+    if empty:
+        say(f"{len(empty):,} empty video{'' if len(empty) == 1 else 's'} (a recording that failed: no picture in it), not kept:\n" + "\n".join(f"  {path}" for path in empty))
     say(f"{'Would copy' if dry else 'Copied'} {copied:,} files ({moved / 1e9:.1f} GB) to {destination}" + (f"; {present:,} were there already" if present else "") + f" ({duration(time.monotonic() - started)})")
     return Pulled(copied, present, failed, moved)
 
