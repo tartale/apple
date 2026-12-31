@@ -1935,3 +1935,18 @@ def test_a_live_photo_asked_for_by_the_name_of_its_photo_brings_its_video(mac, m
     opened(monkeypatch, mac.libraries["Source"])
     assert runner.invoke(app, ["photos", "import", str(folder), "Source", "--name", "IMG_1.HEIC"]).exit_code == 0
     assert [[Path(path).name for path in call[0]] for call in mac.calls("import-photos.applescript")] == [["IMG_1.HEIC", "IMG_1.MOV"]]
+
+
+def test_an_empty_recording_is_left_out_of_the_import_and_does_not_stop_it(mac, monkeypatch, tmp_path, settled):
+    from exif_files import video
+    add_photos(mac.libraries["Source"], [])
+    folder = tmp_path / "backup"
+    make_file(folder / "real.MOV")
+    (folder / "real.MOV").write_bytes(video(0, media=40000))
+    (folder / "failed.MOV").write_bytes(video(0, media=10))
+    opened(monkeypatch, mac.libraries["Source"])
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source"])
+    said = " ".join(result.output.split())
+    assert result.exit_code == 0 and "1 empty video (a recording that failed: no picture in it) not imported" in said and "failed.MOV" in said
+    assert [[Path(path).name for path in call[0]] for call in mac.calls("import-photos.applescript")] == [["real.MOV"]]
+    assert "0 errors, 1 skipped" in said

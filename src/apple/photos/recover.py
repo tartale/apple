@@ -17,7 +17,7 @@ from typing import Annotated, Callable, List, NamedTuple, Optional, Tuple
 
 import typer
 
-from apple.photos import folder_photos, matching, split_plan
+from apple.photos import exif, folder_photos, matching, split_plan
 from apple.photos import powerphotos as pp
 from apple.photos.common import is_dry_run
 from apple.photos.progress import Progress, duration
@@ -750,6 +750,17 @@ def present(found: List[Found]) -> Tuple[List[Found], List[Found], List[str]]:
     return here, gone, denied
 
 
+def without_empty_videos(found: List[Found]) -> Tuple[List[Found], List[Found]]:
+    """(the items of found, the videos of them that hold no picture): Photos refuses those, and would stop the batch."""
+    empty = [item for item in found if exif.is_empty_video(Path(item.files[0]))]
+    return [item for item in found if item not in empty], empty
+
+
+def say_empty(empty: List[Found], what: str) -> None:
+    if empty:
+        typer.echo(f"{count(len(empty), 'empty video')} (a recording that failed: no picture in it) {what}:\n" + "\n".join(f"  {item.files[0]}" for item in empty), err=True)
+
+
 def finish(totals: Totals, dry: bool) -> None:
     """The last line of an import, from what it came to, and its exit status."""
     missing = len(totals.rows) - totals.already
@@ -846,6 +857,9 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
                                 left -= len(gone) + len(unreadable)
                                 if gone or unreadable:
                                     typer.echo(f"{count(len(gone) + len(unreadable), 'file')} not there to import when batch {number} was reached:\n" + "\n".join([f"  {item.files[0]}" for item in gone] + [f"  {path_}" for path_ in unreadable]), err=True)
+                            run, empty = without_empty_videos(run)
+                            left -= len(empty)
+                            say_empty(empty, "not imported")
                             before = len(skipped)
                             done = import_unstuck(run, session, skipped) if run else 0
                             imported += done

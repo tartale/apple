@@ -214,3 +214,16 @@ def test_a_hard_link_that_cannot_be_made_stops_the_run_and_says_why(nas, monkeyp
     monkeypatch.setattr(os, "link", refuse)
     result = stage(many_files(tmp_path, 2), held, "--stage-dir", tmp_path / "out")
     assert result.exit_code == 1 and "Linking failed: [Errno 18] Invalid cross-device link" in said(result) and "give a --stage-dir inside that mount" in said(result)
+
+
+def test_an_empty_recording_is_not_linked(nas, tmp_path):
+    from exif_files import video
+    folder = tmp_path / "in"
+    make_file(folder / "real.MOV", NOON)
+    (folder / "real.MOV").write_bytes(video(0, media=40000))
+    make_file(folder / "failed.MOV", NOON)
+    (folder / "failed.MOV").write_bytes(video(0, media=10))
+    for name in ("real.MOV", "failed.MOV"):
+        os.utime(folder / name, (calendar_seconds := __import__("calendar").timegm((2018, 6, 1, 12, 0, 0)), calendar_seconds))
+    result = stage(folder, nas("one"), "--stage-dir", tmp_path / "out", "--all")
+    assert result.exit_code == 0 and "1 empty video" in result.output and tree(tmp_path / "out") == {"batch-0001": ["real.MOV"]}

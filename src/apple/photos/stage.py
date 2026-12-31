@@ -20,7 +20,7 @@ from apple.photos.library_commands import (
     find_library, group_members, ids_for, known_libraries, looks_like_a_path, need, parse_mode, plan_write, selected_of, within,
 )
 from apple.photos.prefer import Prefer
-from apple.photos.recover import BATCH_SIZE, batches_of, expand_sources, found_row, parse_batch_size, present, print_recover
+from apple.photos.recover import BATCH_SIZE, batches_of, expand_sources, found_row, parse_batch_size, present, print_recover, say_empty, without_empty_videos
 from apple.photos.recover_sources import IGNORED_FOLDERS, PACKAGES, Found, has_database
 
 MANIFEST = "staged.csv"  # batch,name,source: where each link in the batches came from
@@ -335,6 +335,8 @@ def stage_command(
                 + (f", {len(items) - len(new)} already linked" if len(items) > len(new) else "") + (f", {target.there} left out (there already, or the same photo as another file)" if target.there else ""), err=True)
             for run in runs if not dry else []:
                 run, gone, unreadable = present(run)
+                run, empty = without_empty_videos(run)
+                say_empty(empty, "not linked")
                 errors += len(gone) + len(unreadable)
                 if gone or unreadable:
                     typer.echo(f"{count(len(gone) + len(unreadable), 'file')} not there to link:\n" + "\n".join(f"  {path}" for path in [item.files[0] for item in gone] + unreadable), err=True)
