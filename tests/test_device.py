@@ -235,3 +235,52 @@ def test_the_newest_photos_are_read_from_the_write_ahead_log_as_a_live_device_ha
     result = pull(tmp_path / "out", "--from-folder", media)
     assert result.exit_code == 0, result.output
     assert tree(tmp_path / "out")["camera-roll/2020/IMG_0009.JPG"] == b"newest"
+
+
+def screen(written: str) -> list:
+    """What a terminal shows after the text was written to it (carriage return, new line, and the erase and cursor-up escapes)."""
+    rows, row, column = [""], 0, 0
+    i = 0
+    while i < len(written):
+        for code, act in (("\x1b[2K", "erase line"), ("\x1b[K", "erase rest"), ("\x1b[A", "up")):
+            if written.startswith(code, i):
+                if act == "erase line":
+                    rows[row] = ""
+                elif act == "erase rest":
+                    rows[row] = rows[row][:column]
+                else:
+                    row = max(row - 1, 0)
+                i += len(code)
+                break
+        else:
+            char = written[i]
+            if char == "\r":
+                column = 0
+            elif char == "\n":
+                row, column = row + 1, 0
+                rows += [""] * (row + 1 - len(rows))
+            else:
+                line = rows[row].ljust(column)
+                rows[row] = line[:column] + char + line[column + 1:]
+                column += 1
+            i += 1
+    return [line.rstrip() for line in rows if line.strip()]
+
+
+def test_on_a_terminal_the_last_files_path_is_not_left_below_the_summary(tmp_path, monkeypatch):
+    import io
+    from apple.photos import progress as progress_module
+
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    terminal = Terminal()
+    monkeypatch.setattr(device_module, "Progress", lambda: progress_module.Progress(terminal))
+    media = make_media(tmp_path / "Media")
+    source = device_module.FolderSource(media)
+    with device_module.local_scratch() as scratch:
+        items, _ = device_module.roll_items(device_module.read_database(source, Path(scratch)), source)
+    device_module.pull(source, tmp_path / "out", items, False, lambda text: terminal.write(text + "\n"))
+    shown = screen(terminal.getvalue())
+    assert len(shown) == 1 and shown[0].startswith("Copied 5 files"), shown

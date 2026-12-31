@@ -398,6 +398,7 @@ def pull(source: Source, destination: Path, items: List[Item], dry: bool, say: C
     finally:
         if handle:
             handle.close()
+    progress.clear()  # its second line, the path of the last file, would be left below what is said next
     say(f"{'Would copy' if dry else 'Copied'} {copied:,} files ({moved / 1e9:.1f} GB) to {destination}" + (f"; {present:,} were there already" if present else "") + f" ({duration(time.monotonic() - started)})")
     return Pulled(copied, present, failed, moved)
 
