@@ -390,3 +390,18 @@ def test_at_a_terminal_a_number_is_asked_for_until_one_of_the_choices_is_given(m
     monkeypatch.setattr(device_module.sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(device_module.typer, "prompt", lambda text, err: next(answers))
     assert device_module.ask_which("More than one:", [MINE_USB, HERS_USB]) == HERS_USB
+
+
+def test_the_devices_are_asked_for_again_when_none_is_reported_at_first():
+    import asyncio
+    answers = iter([[], [], ["phone"], ["later"]])
+
+    async def list_devices():
+        return next(answers)
+
+    assert asyncio.run(device_module.keep_looking(list_devices, seconds=5, pause=0)) == ["phone"]  # a device on Wi-Fi, reported late
+
+    async def nothing():
+        return []
+
+    assert asyncio.run(device_module.keep_looking(nothing, seconds=0.05, pause=0.01)) == []  # none: given up after a while

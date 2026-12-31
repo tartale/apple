@@ -234,6 +234,20 @@ def pick(devices: List[Reachable], wanted: Optional[str], connection: Optional[s
     return choose("More than one device, or connection, can be read:", options)
 
 
+LOOK_SECONDS = 5.0  # how long to keep asking for the devices when none is found: one on Wi-Fi is not always reported at once
+
+
+async def keep_looking(list_devices, seconds: Optional[float] = None, pause: float = 0.5) -> list:
+    """The devices list_devices() reports, asked again until one is or `seconds` (LOOK_SECONDS) have gone by: it waits only a tenth
+    of a second for the computer's device service, which does not always report a device on Wi-Fi in that time."""
+    deadline = time.monotonic() + (LOOK_SECONDS if seconds is None else seconds)
+    while True:
+        found = await within_time(list_devices())
+        if found or time.monotonic() >= deadline:
+            return found
+        await asyncio.sleep(pause)
+
+
 def reachable_devices() -> List[Reachable]:
     """Every device the computer can reach, over USB and over Wi-Fi (one it has paired with that shows on the network), with the name,
     model and iOS version of each that answers within CONNECT_SECONDS."""
@@ -242,7 +256,7 @@ def reachable_devices() -> List[Reachable]:
 
     async def gather() -> List[Reachable]:
         found = []
-        for device in await within_time(usbmux.list_devices()):
+        for device in await keep_looking(usbmux.list_devices):
             connection = USB if device.is_usb else WIFI
             try:
                 lockdown = await within_time(create_using_usbmux(serial=device.serial, connection_type="USB" if device.is_usb else "Network", autopair=False))
