@@ -641,35 +641,58 @@ def copy_from(source: Source, destination: Path, messages: bool, dry: bool, keep
 SAME_MOMENT = 2  # seconds: a library's date and the device's for the same photo, which the library rounds, differ by less
 
 
-def not_held(libraries: List[Path], say: Callable[[str], None]) -> Callable[[List[Item], Source], List[Item]]:
-    """What of the items to copy the libraries do not clearly hold already, so that only that is copied. A photo is held when a library
-    (any of them: one near the end of a year can be filed in the next) has a file of the very same size with the photo's name or its
-    time to the second. One of that size at another time or with another name is copied all the same, and the import, which compares
-    the bytes, settles it; nothing is left out on a guess. A Live Photo's video goes with its photo."""
+def not_held(libraries: Dict[str, Path], split: bool, first: Optional[datetime], last: Optional[datetime],
+             say: Callable[[str], None]) -> Callable[[List[Item], Source], List[Item]]:
+    """What of the items to copy for an import: those of the years asked for (first and last, None for any) that the library they go
+    into does not clearly hold already. That is the one library, or with split the photos-YEAR or videos-YEAR one of the photo's
+    year, and the one next door too for a photo within a day of the year's ends (the databases keep UTC dates, PowerPhotos files by
+    local date): a copy filed in another year does not count, so the photo goes where it belongs and `split --fix` can take the stray
+    away. Held is a file of the very same size with the photo's name or its time to the second; one of that size at another time or
+    with another name is copied all the same, and the import, which compares the bytes, settles it, so nothing is left out on a guess.
+    A Live Photo's video goes with its photo."""
 
     def keep(items: List[Item], source: Source) -> List[Item]:
-        by_size: Dict[str, List[Tuple[float, str]]] = {}
+        years = [item for item in items if not (first or last) or (item.taken is not None and (first or datetime.min).year <= time.gmtime(item.taken).tm_year <= (last or datetime.max).year)]
+        if len(years) < len(items):
+            say(f"{len(items) - len(years):,} of them are of other years than --years: not copied")
+        read: Dict[str, Dict[str, List[Tuple[float, str]]]] = {}
         progress = Progress()
-        for number, library in enumerate(libraries, 1):
-            progress.update(f"Reading what the libraries hold: {number}/{len(libraries)}", always=True, detail=library.name)
-            try:
-                held = pp.library_photos(library)
-            except pp.PowerPhotosError as error:
-                progress.clear()
-                say(f"{library.name} cannot be read, so what it holds is copied again: {error}")
-                continue
-            for when, size, name in held.visible + held.hidden + held.trashed:
-                by_size.setdefault(size, []).append((calendar.timegm(time.strptime(when, "%Y-%m-%d %H:%M:%S")), name.lower()))
-        progress.clear()
+
+        def held_by(name: str) -> Dict[str, List[Tuple[float, str]]]:
+            """What the library holds, by file size: (its time, its name) of each photo; read once, and empty for one not there."""
+            if name not in read:
+                read[name] = {}
+                if name in libraries:
+                    progress.update(f"Reading what the libraries hold: {len(read)}", always=True, detail=libraries[name].name)
+                    try:
+                        held = pp.library_photos(libraries[name])
+                    except pp.PowerPhotosError as error:
+                        progress.clear()
+                        say(f"{libraries[name].name} cannot be read, so what it holds is copied again: {error}")
+                        return read[name]
+                    for when, size, file_name in held.visible + held.hidden + held.trashed:
+                        read[name].setdefault(size, []).append((calendar.timegm(time.strptime(when, "%Y-%m-%d %H:%M:%S")), file_name.lower()))
+            return read[name]
+
+        def homes(item: Item) -> List[str]:
+            if not split:
+                return [""]
+            if item.taken is None:
+                return []
+            kind, year = pp.media_of(item.name) or "photos", time.gmtime(item.taken).tm_year
+            near = [year] + [year - 1] * (time.gmtime(item.taken - 86400).tm_year < year) + [year + 1] * (time.gmtime(item.taken + 86400).tm_year > year)
+            return [f"{kind}-{other}" for other in near]
+
         wanted, there = [], 0
-        for item in items:
+        for item in years:
             size = item.size if item.size is not None else (source.size(item.path) if item.kind == "camera-roll" else None)
-            same = by_size.get(str(size), []) if size else []
+            same = [entry for home in homes(item) for entry in held_by(home).get(str(size), [])] if size else []
             if any(name == item.name.lower() or (item.taken is not None and abs(when - item.taken) <= SAME_MOMENT) for when, name in same):
                 there += 1
             else:
                 wanted.append(item)
-        say(f"{there:,} of them the libraries hold already (a file of the same size, and name or time): not copied; {len(wanted):,} to copy")
+        progress.clear()
+        say(f"{there:,} of them the libraries they go into hold already (a file of the same size, and name or time): not copied; {len(wanted):,} to copy")
         return wanted
 
     return keep
@@ -760,7 +783,7 @@ def import_command(
     else:
         source = open_source(from_backup, from_folder, device, connection and connection.value)
         try:
-            result = copy_from(source, media, messages, dry, not_held(sorted(set(libraries.values())), lambda text: typer.echo(text, err=True)))
+            result = copy_from(source, media, messages, dry, not_held(libraries, split, first, last, lambda text: typer.echo(text, err=True)))
         finally:
             source.close()
         report(result)

@@ -134,7 +134,7 @@ def split_libraries(destination: str) -> Dict[str, Path]:
     if folder.is_dir():
         if folder.name.endswith(PACKAGES) or has_database(folder):
             raise typer.BadParameter(f"{destination} is one library: with --split, give the folder or the PowerPhotos library group that holds the libraries (photos-2018, videos-2018, ...)")
-        return {entry.stem: entry for entry in sorted(folder.glob("*.photoslibrary"))}
+        return {entry.stem: entry for entry in sorted(folder.glob("*.photoslibrary")) if has_database(entry)}  # not a stray file or a half-deleted one
     if looks_like_a_path(destination):
         fail(f"{destination} does not exist.")
     members = group_members(destination)
