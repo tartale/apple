@@ -824,6 +824,7 @@ def import_command(
     no_pull: bool = typer.Option(False, "--no-pull", help="Import what an earlier run copied into --work-dir, without reading the device again (it need not be plugged in). Not with the options that say where to copy from."),
     diff_mode: str = typer.Option("content=identical,filename=ignore", "--diff-mode", help="How a photo the library has is told (see `diff --help`). By default the same bytes, whatever its name: a library made from the device before may have them under another name, and Photos gives a date a second or an hour off."),
     batch_size: str = typer.Option("500", help="As for `import`."),
+    convert_videos: bool = typer.Option(True, "--convert/--no-convert", help="As for `import`: a video Photos cannot read is converted into MP4 to import it."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Copy and import nothing; say what would be. Same as DRY_RUN=true."),
 ) -> None:
     """[macOS only, to import] Copy the photos and videos of an iPhone or iPad (as `device pull` does) and import into Photos those the
@@ -876,7 +877,7 @@ def import_command(
         typer.echo(f"== {name or destination}", err=True)
         try:
             done = import_found_command(
-                [str(media)], str(libraries[name]), diff_mode=diff_mode, batch_size=batch_size, dry_run=dry, media=Media(kind),
+                [str(media)], str(libraries[name]), diff_mode=diff_mode, batch_size=batch_size, dry_run=dry, media=Media(kind), convert_videos=convert_videos,
                 since=datetime(year, 1, 1) if year else first, until=datetime(year, 12, 31) if year else last,
             )
             if done is not None and done.declined:

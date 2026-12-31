@@ -22,7 +22,7 @@ A photo is its file name + size + modification time. `backup` builds `albums.csv
 - The PowerPhotos commands are tested with `tests/fakes/osascript`; the AppleScript itself cannot run in the sandbox and is validated by the user on a Mac.
 - Tests use `tests/fakes/rclone`, a local-directory stand-in (`FAKE_CLOUD/<remote>/<path>`; `FAKE_FAIL=lsf|copy-album` injects failures). There is no real iCloud account in the sandbox, so behavior against the real remote is validated by the user on the NAS: `./apple photos backup --dry-run`, then a real run.
 - Mutation-check a test written for a bug: reintroduce the bug, confirm the test fails, restore.
-- bats, typer, rich, pytest, pymobiledevice3 and pyiosbackup are baked into the sandbox image (`.claude/sandbox/plugin.sh`). Until the image is rebuilt, bats can be installed from bats-core into `.tmp/` (gitignored) on `PATH`, and the Python packages into `.tmp/site` with `PYTHONPATH`.
+- bats, typer, rich, pytest, pymobiledevice3, pyiosbackup and imageio-ffmpeg are baked into the sandbox image (`.claude/sandbox/plugin.sh`). Until the image is rebuilt, bats can be installed from bats-core into `.tmp/` (gitignored) on `PATH`, and the Python packages into `.tmp/site` with `PYTHONPATH`.
 
 ## Issues
 

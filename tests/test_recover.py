@@ -1981,3 +1981,69 @@ def test_an_empty_recording_is_left_out_of_the_import_and_does_not_stop_it(mac, 
     assert result.exit_code == 0 and "1 empty video (a recording that failed: no picture in it) not imported" in said and "failed.MOV" in said
     assert [[Path(path).name for path in call[0]] for call in mac.calls("import-photos.applescript")] == [["real.MOV"]]
     assert "0 errors, 1 skipped" in said
+
+
+def video_folder(tmp_path):
+    """A folder of videos: a Video CD's MPEG, a camera's Motion JPEG AVI (Photos reads it), an AVI with an old codec, and a QuickTime file."""
+    folder = tmp_path / "videos"
+    for name, content, when in (("vcd.mpeg", b"\x00\x00\x01\xba vcd", "2003-10-04 08:00:00"), ("camera.avi", b"RIFF....AVI MJPG", WHEN),
+                                ("old.avi", b"RIFF....AVI DIV3", LATER), ("phone.mov", __import__("exif_files").video(0, media=40000), WHEN)):
+        make_file(folder / name, when)
+        (folder / name).write_bytes(content)
+        os.utime(folder / name, (unix(when), unix(when)))
+    return folder
+
+
+def photos_gets(monkeypatch):
+    """What Photos is given: the name, bytes and modification time of each file, kept as it is handed over."""
+    given = []
+
+    def import_files(found, force=False, timeout=None):
+        for item in found:
+            path = Path(item.files[0])
+            given.append((path.name, path.read_bytes(), int(path.stat().st_mtime)))
+        return len(found)
+
+    monkeypatch.setattr(recover_module, "import_files", import_files)
+    return given
+
+
+def test_a_video_photos_cannot_read_is_converted_into_mp4_dated_as_the_original(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = video_folder(tmp_path)
+    opened(monkeypatch, mac.libraries["Source"])
+    given = photos_gets(monkeypatch)
+    monkeypatch.setenv("FAKE_FFMPEG_LOG", str(tmp_path / "ffmpeg.log"))
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--all"])
+    text = " ".join(result.output.split())
+    assert result.exit_code == 0, result.output
+    assert sorted(name for name, _, _ in given) == ["camera.avi", "old.mp4", "phone.mov", "vcd.mp4"]  # the Motion JPEG AVI Photos reads as it is
+    assert dict((name, data) for name, data, _ in given)["vcd.mp4"] == b"MP4:\x00\x00\x01\xba vcd"
+    assert dict((name, when) for name, _, when in given)["vcd.mp4"] == unix("2003-10-04 08:00:00")
+    assert "Converted into MP4, as Photos cannot read them as they are" in text and "vcd.mpeg -> vcd.mp4" in text
+    assert len((tmp_path / "ffmpeg.log").read_text().splitlines()) == 2 and "creation_time=2003-10-04T08:00:00Z" in (tmp_path / "ffmpeg.log").read_text()
+    assert (folder / "vcd.mpeg").read_bytes() == b"\x00\x00\x01\xba vcd"  # the original as it was
+    assert not list(recover_module.pp.SCRATCH_ROOT.glob("*/vcd.mp4"))  # the MP4 is gone once Photos has it
+
+
+def test_with_no_convert_the_videos_go_as_they_are(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = video_folder(tmp_path)
+    opened(monkeypatch, mac.libraries["Source"])
+    given = photos_gets(monkeypatch)
+    monkeypatch.setenv("FAKE_FFMPEG_LOG", str(tmp_path / "ffmpeg.log"))
+    plain = runner.invoke(app, ["photos", "import", str(folder), "Source", "--all", "--no-convert"])
+    assert plain.exit_code == 0 and sorted(name for name, _, _ in given) == ["camera.avi", "old.avi", "phone.mov", "vcd.mpeg"]
+    assert not (tmp_path / "ffmpeg.log").exists()
+
+
+def test_a_video_ffmpeg_cannot_convert_is_named_and_given_to_photos_as_it_is(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = tmp_path / "videos"
+    make_file(folder / "bad.mpg")
+    (folder / "bad.mpg").write_bytes(b"\x00\x00\x01\xba BROKEN")
+    opened(monkeypatch, mac.libraries["Source"])
+    given = photos_gets(monkeypatch)
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--all"])
+    assert result.exit_code == 0 and "bad.mpg: could not be converted (" in " ".join(result.output.split())
+    assert [name for name, _, _ in given] == ["bad.mpg"]
