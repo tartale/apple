@@ -417,8 +417,28 @@ def roll_items(database: Path, source: Source) -> Tuple[List[Item], Dict[str, in
     return items, left
 
 
+STILLS = (".heic", ".jpg", ".jpeg")  # the photo of a Live Photo
+CLIPS = (".mov", ".mp4")  # and its video
+
+
 def message_items(source: Source) -> List[Item]:
-    return [Item("messages", path, path, posixpath.basename(path), when, size=source.where("MediaDomain", path)[1]) for path, when in source.attachments()]
+    """What Messages received, one item for each: a Live Photo, which Messages keeps as a photo and a video of the same name in the same
+    attachment folder, is one item, the photo with its video, as the camera roll's is, so that the two are copied, named and imported
+    together and Photos makes one Live Photo of them again."""
+    received = list(source.attachments())
+    by_folder: Dict[Tuple[str, str], Dict[str, str]] = {}
+    for path, _ in received:
+        stem, ending = posixpath.splitext(path)
+        by_folder.setdefault((posixpath.dirname(path), posixpath.basename(stem).lower()), {})[ending.lower()] = path
+    video_of, videos = {}, set()
+    for endings in by_folder.values():
+        still = next((endings[ending] for ending in STILLS if ending in endings), None)
+        clip = next((endings[ending] for ending in CLIPS if ending in endings), None)
+        if still and clip:
+            video_of[still] = clip
+            videos.add(clip)
+    return [Item("messages", path, path, posixpath.basename(path), when, video_of.get(path), source.where("MediaDomain", path)[1])
+            for path, when in received if path not in videos]
 
 
 def read_database(source: Source, scratch: Path) -> Path:

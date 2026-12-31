@@ -626,3 +626,32 @@ def test_a_file_photos_did_not_import_keeps_what_was_copied(tmp_path, mac, monke
     assert "Photos did not import 1 file it was given" in text and "IMG_0006.MOV" in text.split("did not import")[1]
     assert "is kept: it holds what was not imported, 1 that Photos did not import into Source" in text and (work / "media").is_dir()
     assert "Everything copied is in its library" not in text
+
+
+def test_a_live_photo_received_in_messages_is_one_item_photo_and_video_together(tmp_path):
+    media = make_media(tmp_path / "Media", [])
+    backup = make_backup(tmp_path / "backup", media, {
+        "3e/14/X/IMG_9.HEIC": (b"its photo", "2024-06-23 01:44:59"), "3e/14/X/IMG_9.MOV": (b"its video", "2024-06-23 01:44:59"),
+        "3e/15/Y/IMG_9.HEIC": (b"another photo", "2024-06-24 01:44:59"),  # the same name, from another message: its own
+        "3e/16/Z/clip.MOV": (b"a video", "2024-06-25 01:44:59"),
+    })
+    source = device_module.BackupSource(backup)
+    items = device_module.message_items(source)
+    assert sorted((item.name, bool(item.video)) for item in items) == [("IMG_9.HEIC", False), ("IMG_9.HEIC", True), ("clip.MOV", False)]
+    result = pull(tmp_path / "out", "--from-backup", backup, "--messages")
+    assert result.exit_code == 0, result.output
+    got = sorted(name for name in tree(tmp_path / "out") if name.startswith("messages/"))
+    assert got == ["messages/2024/IMG_9-2.HEIC", "messages/2024/IMG_9-2.MOV", "messages/2024/IMG_9.HEIC", "messages/2024/clip.MOV"] or \
+        got == ["messages/2024/IMG_9-2.HEIC", "messages/2024/IMG_9.HEIC", "messages/2024/IMG_9.MOV", "messages/2024/clip.MOV"]
+    paired = [name for name in got if name.endswith(".MOV") and not name.endswith("clip.MOV")][0]
+    assert tree(tmp_path / "out")[paired] == b"its video" and tree(tmp_path / "out")[paired.replace(".MOV", ".HEIC")] == b"its photo"  # under its photo's name
+
+
+def test_a_live_photo_received_in_messages_whose_photo_the_library_has_is_not_copied(tmp_path):
+    holder = tmp_path / "libraries"
+    holder.mkdir()
+    add_photos(make_library(holder, "lib", 19607), [("2024-06-23 01:44:59", 9, "IMG_9.HEIC")])
+    backup = make_backup(tmp_path / "backup", make_media(tmp_path / "Media", []), {"3e/14/X/IMG_9.HEIC": (b"its photo", "2024-06-23 01:44:59"), "3e/14/X/IMG_9.MOV": (b"its video", "2024-06-23 01:44:59")})
+    source = device_module.BackupSource(backup)
+    keep = device_module.not_held({"": holder / "lib.photoslibrary"}, False, None, None, lambda text: None)(device_module.message_items(source), source)
+    assert keep == []  # the video goes with its photo, which the library has
