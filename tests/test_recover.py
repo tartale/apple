@@ -2062,3 +2062,23 @@ def test_a_video_converted_and_imported_by_an_earlier_run_is_not_converted_again
     assert sorted(name for name, _, _ in given) == ["camera.avi", "old.mp4", "phone.mov"]  # old.avi's MP4 is not the one of that other date
     assert "1 video Photos cannot read as they are the library holds already as MP4 (converted by an earlier run): not imported again" in text
     assert len((tmp_path / "ffmpeg.log").read_text().splitlines()) == 1
+
+
+def test_an_mp4_named_as_mpeg_is_rewrapped_not_encoded_again_and_one_ffmpeg_cannot_read_is_said(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = tmp_path / "videos"
+    make_file(folder / "video000000.mpeg", "2025-03-24 03:39:06")
+    (folder / "video000000.mpeg").write_bytes(__import__("exif_files").video(0, media=40000))  # an MP4, as an Android phone sends one
+    os.utime(folder / "video000000.mpeg", (unix("2025-03-24 03:39:06"),) * 2)
+    make_file(folder / "mystery.mpg")  # neither MPEG nor MP4 inside
+    opened(monkeypatch, mac.libraries["Source"])
+    given = photos_gets(monkeypatch)
+    monkeypatch.setenv("FAKE_FFMPEG_LOG", str(tmp_path / "ffmpeg.log"))
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--all"])
+    text = " ".join(result.output.split())
+    log = (tmp_path / "ffmpeg.log").read_text()
+    assert result.exit_code == 0, result.output
+    assert sorted(name for name, _, _ in given) == ["mystery.mpg", "video000000.mp4"]
+    assert "-c copy" in log and "libx264" not in log and "creation_time=2025-03-24T03:39:06Z" in log and "comment=rewrapped from video000000.mpeg" in log
+    assert "video000000.mpeg -> video000000.mp4 (an MP4 already, only named as MPEG: rewrapped, not encoded again)" in text
+    assert "ffmpeg cannot read 1 video either, so they go to Photos as they are:" in text and "mystery.mpg" in text.split("cannot read")[1]
