@@ -2,3 +2,4 @@
 - [PowerPhotos reports notes](powerphotos-reports-notes.md) — .ppreport bundle layout, Assets.db tables, result codes (6 ok, 8 failed, 2 skipped), the operation error JSON
 - [PowerPhotos logs notes](powerphotos-logs-notes.md) — the .log files, `Session … completed/failed` and `Error shown:` lines, why the Diagnostics buffer is not worth parsing
 - [Refreshing the PowerPhotos notes](refreshing-powerphotos-agents-docs.md) — how the two AGENTS.md files were found and the cp commands to copy them over again
+- [PowerPhotos error 26](powerphotos-error-26-stale-library.md) — "Transfer failed … (26)" can be a stale second library of the same name in PowerPhotos' list; check that before a restart

@@ -44,11 +44,16 @@ class Progress:
         room = shutil.get_terminal_size().columns - 1
         return path if len(path) <= room else "…" + path[-max(room - 1, 1):]
 
-    def line(self, text: str) -> None:
+    def clear(self) -> None:
+        """Takes the status off a terminal (both of its lines), so that what is written next is not mixed with it."""
         if self.terminal and self.width:
             self.stream.write("\r" + " " * self.width + ("\n\x1b[2K\x1b[A" if self.two_lines else "") + "\r")
+            self.stream.flush()
             self.width = 0
             self.two_lines = False
+
+    def line(self, text: str) -> None:
+        self.clear()
         self.stream.write(text + "\n")
         self.stream.flush()
         self.last = time.monotonic()
