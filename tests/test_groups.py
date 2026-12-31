@@ -186,3 +186,13 @@ def test_the_scripts_take_a_library_with_its_group():
 def test_the_listing_script_reads_the_group_of_each_library():
     script = (pp.APPLESCRIPTS / "libraries.applescript").read_text()
     assert "name of (library group of library i)" in script and "& tab & theGroup" in script
+
+
+def test_libraries_of_one_name_in_different_groups_are_no_clash(mac, monkeypatch):
+    mac.make("photos-2018-b", 15000)
+    monkeypatch.setenv("FAKE_LIBRARIES", "\n".join([f"photos-2018\t{mac.libraries['photos-2018']}/\tTom", f"photos-2018\t{mac.libraries['photos-2018-b']}/\tMarissa",
+                                                      f"Source\t{mac.libraries['Source']}/\t"]))
+    listing = runner.invoke(app, ["photos", "libraries"])
+    assert listing.exit_code == 0 and "share a name" not in listing.output and listing.stdout.count("photos-2018\t") == 2
+    outdated = runner.invoke(app, ["photos", "libraries", "--outdated"])
+    assert outdated.exit_code == 0 and outdated.stdout.startswith("Marissa/photos-2018\t") and "Tom/photos-2018" not in outdated.stdout
