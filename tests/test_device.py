@@ -434,3 +434,62 @@ def test_device_import_copies_only_what_the_libraries_lack(tmp_path):
     result = runner.invoke(app, ["photos", "device", "import", str(holder), "--split", "--work-dir", str(tmp_path / "work"), "--from-folder", str(make_media(tmp_path / "Media")), "--dry-run"])
     said = " ".join(result.output.split())
     assert "1 of them the libraries hold already" in said and "3 to copy" in said and "Would copy 3 files" in said
+
+
+@pytest.fixture
+def photos_imports(monkeypatch, mac):
+    """macOS with Photos, which imports every file it is given (and fails when FAIL is set); the files are kept."""
+    from apple.photos import recover as recover_module
+    from test_recover import opened
+    calls = []
+
+    def import_files(found, force=False, timeout=None):
+        if os.environ.get("FAIL"):
+            raise device_module.pp.PowerPhotosError("Photos stopped")
+        calls.append([Path(item.files[0]).name for item in found])
+        return len(found)
+
+    monkeypatch.setattr(recover_module, "import_files", import_files)
+    monkeypatch.setattr(recover_module, "wait_until_settled", lambda *args: True)
+    monkeypatch.setattr(recover_module, "OPEN_WAIT_SECONDS", 0)
+    return calls, lambda *libraries: opened(monkeypatch, *libraries)
+
+
+def device_import(*args):
+    return runner.invoke(app, ["photos", "device", "import", *map(str, args)])
+
+
+def test_what_was_copied_is_deleted_once_everything_is_in_its_library(tmp_path, mac, photos_imports):
+    calls, open_in_photos = photos_imports
+    add_photos(mac.libraries["Source"], [])
+    open_in_photos(mac.libraries["Source"])
+    work = tmp_path / "work"
+    result = device_import("Source", "--work-dir", work, "--from-folder", make_media(tmp_path / "Media"))
+    assert result.exit_code == 0, result.output
+    assert sorted(name for call in calls for name in call) == ["IMG_0001.HEIC", "IMG_0003-2.JPG", "IMG_0003.JPG", "IMG_0006.MOV"]
+    assert "deleted" in result.output and not work.exists()
+
+
+def test_the_copy_is_kept_with_no_cleanup_after_an_error_and_for_a_year_with_no_library(tmp_path, mac, monkeypatch, photos_imports):
+    calls, open_in_photos = photos_imports
+    add_photos(mac.libraries["Source"], [])
+    open_in_photos(mac.libraries["Source"])
+    media = make_media(tmp_path / "Media")
+    (tmp_path / "mine").mkdir()
+    (tmp_path / "mine" / "notes.txt").write_text("not the tool's")
+    kept = device_import("Source", "--work-dir", tmp_path / "mine", "--from-folder", media, "--no-cleanup")
+    assert kept.exit_code == 0 and (tmp_path / "mine" / "media").is_dir()
+    monkeypatch.setenv("FAIL", "true")
+    failed = device_import("Source", "--work-dir", tmp_path / "work", "--from-folder", media)
+    assert failed.exit_code == 1 and "is kept" in " ".join(failed.output.split()) and (tmp_path / "work" / "media").is_dir()
+    monkeypatch.delenv("FAIL")
+    holder = tmp_path / "libraries"
+    holder.mkdir()
+    add_photos(make_library(holder, "photos-2019", 19607), [])
+    open_in_photos(holder / "photos-2019.photoslibrary", mac.libraries["Source"])
+    partly = device_import(holder, "--split", "--work-dir", tmp_path / "split", "--from-folder", media)
+    said = " ".join(partly.output.split())
+    assert partly.exit_code == 0 and "is kept: it holds what was not imported, photos of 2018 (no library), videos of 2019 (no library)" in said
+    assert (tmp_path / "split" / "media").is_dir()
+    done = device_import("Source", "--work-dir", tmp_path / "mine", "--no-pull")  # what --no-cleanup kept, imported again: deleted, the rest left
+    assert done.exit_code == 0 and not (tmp_path / "mine" / "media").exists() and (tmp_path / "mine" / "notes.txt").exists()

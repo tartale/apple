@@ -698,7 +698,7 @@ def pull_command(
 
 def import_command(
     destination: str = typer.Argument(..., help="The library to import into (a name from `./apple photos libraries`, or the path of a .photoslibrary); with --split, what holds the libraries: a PowerPhotos library group, or a folder of .photoslibrary folders."),
-    work_dir: Path = typer.Option(..., "--work-dir", help="Where the files are copied to first (it can be kept: a rerun goes on from it). A local disk is quickest."),
+    work_dir: Path = typer.Option(..., "--work-dir", help="Where the files are copied to first, in media/ (a rerun goes on from it). A local disk is quickest."),
     split: bool = typer.Option(False, "--split", help="Import each photo and video into the library `split` files it in, photos-YEAR or videos-YEAR of the DESTINATION (by the date it was taken, in UTC); a year with no library is said and left out."),
     years: Optional[str] = typer.Option(None, help="Only one year or a range, such as 2018 or 2018-2020."),
     from_backup: Optional[Path] = SourceOptions["from_backup"],
@@ -706,6 +706,7 @@ def import_command(
     device: Optional[str] = SourceOptions["device"],
     connection: Optional[Connection] = SourceOptions["connection"],
     messages: bool = SourceOptions["messages"],
+    cleanup: bool = typer.Option(True, "--cleanup/--no-cleanup", help="When every file copied went into its library with no error, delete what was copied (--work-dir's media/, and the folder itself when that leaves it empty). After an error, or with a year that has no library, it is kept, so a rerun goes on from it."),
     no_pull: bool = typer.Option(False, "--no-pull", help="Import what an earlier run copied into --work-dir, without reading the device again (it need not be plugged in). Not with the options that say where to copy from."),
     diff_mode: str = typer.Option("content=identical,filename=ignore", "--diff-mode", help="How a photo the library has is told (see `diff --help`). By default the same bytes, whatever its name: a library made from the device before may have them under another name, and Photos gives a date a second or an hour off."),
     batch_size: str = typer.Option("500", help="As for `import`."),
@@ -739,15 +740,17 @@ def import_command(
     if dry and not media.exists():
         typer.echo("The import is worked out once the files are copied: run without --dry-run, or `device pull` first and then this with --dry-run.", err=True)
         return
-    targets = []
+    targets, left = [], []
     held = kinds_by_year(media)
     for year, kind in sorted(held):
         if (first and year < first.year) or (last and year > last.year):
+            left.append(f"{kind} of {year} (not in --years)")
             continue
         if split:
             name = f"{kind}-{year}"
             if name not in libraries:
                 typer.echo(f"{name}: no such library in {destination}, so its {kind} of {year} are not imported (create it, then run this again)", err=True)
+                left.append(f"{kind} of {year} (no library)")
                 continue
             targets.append((name, kind, year))
     if not split:
@@ -761,5 +764,22 @@ def import_command(
             )
         except typer.Exit as stop:
             if stop.exit_code:
-                typer.echo(f"Stopped at {name or destination}: run this again to go on from there.", err=True)
+                typer.echo(f"Stopped at {name or destination}: run this again to go on from there ({work_dir} is kept).", err=True)
                 raise
+    if dry or not cleanup:
+        return
+    if left:
+        typer.echo(f"{media} is kept: it holds what was not imported, {', '.join(left)}.", err=True)
+        return
+    clean_up(work_dir.expanduser(), media)
+
+
+def clean_up(work_dir: Path, media: Path) -> None:
+    """Deletes what device import copied (media/, and in it the backup made for Messages), and work_dir too when that leaves it empty;
+    nothing else in work_dir is touched."""
+    shutil.rmtree(media)
+    try:
+        work_dir.rmdir()  # only when empty
+    except OSError:
+        pass
+    typer.echo(f"Everything copied is in its library: deleted {media}", err=True)
