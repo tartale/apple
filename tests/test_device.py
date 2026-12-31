@@ -405,3 +405,32 @@ def test_the_devices_are_asked_for_again_when_none_is_reported_at_first():
         return []
 
     assert asyncio.run(device_module.keep_looking(nothing, seconds=0.05, pause=0.01)) == []  # none: given up after a while
+
+
+def test_only_what_the_libraries_do_not_clearly_hold_is_copied_for_an_import(tmp_path):
+    holder = tmp_path / "libraries"
+    holder.mkdir()
+    add_photos(make_library(holder, "photos-2018", 19607), [("2018-06-01 13:00:00", 10, "IMG_0001.HEIC")])  # its name and size, an hour off
+    add_photos(make_library(holder, "photos-2020", 19607), [("2019-03-01 08:00:01", 11, "45AC4264-F03A.JPG")])  # under an id, a second off, and in the next year's library
+    add_photos(make_library(holder, "videos-2019", 19607), [("2019-06-02 08:00:00", 7, "other.mov")])  # only the size: a day later, another name
+    add_photos(make_library(holder, "photos-2019", 19607), [("2019-07-01 08:00:00", 999, "IMG_0003.JPG")])  # its name and time, another size: another photo
+    media = make_media(tmp_path / "Media")
+    source = device_module.FolderSource(media)
+    said = []
+    with device_module.local_scratch() as scratch:
+        items, _ = device_module.roll_items(device_module.read_database(source, Path(scratch)), source)
+    keep = device_module.not_held(sorted(holder.glob("*.photoslibrary")), said.append)(items, source)
+    assert [item.name for item in keep] == ["IMG_0006.MOV", "IMG_0003.JPG"] and keep[1].key == "U7"  # the video, settled by the import; and what no library has
+    assert "2 of them the libraries hold already" in said[-1] and "2 to copy" in said[-1]
+    device_module.pull(source, tmp_path / "out", keep, False, said.append)
+    assert sorted(tree(tmp_path / "out")) == ["camera-roll/2019/IMG_0003.JPG", "camera-roll/2019/IMG_0006.MOV"]  # no Live Photo video without its photo
+
+
+def test_device_import_copies_only_what_the_libraries_lack(tmp_path):
+    holder = tmp_path / "libraries"
+    holder.mkdir()
+    for name in ("photos-2018", "photos-2019", "videos-2019"):
+        add_photos(make_library(holder, name, 19607), [("2018-06-01 12:00:00", 10, "IMG_0001.HEIC")] if name == "photos-2018" else [])
+    result = runner.invoke(app, ["photos", "device", "import", str(holder), "--split", "--work-dir", str(tmp_path / "work"), "--from-folder", str(make_media(tmp_path / "Media")), "--dry-run"])
+    said = " ".join(result.output.split())
+    assert "1 of them the libraries hold already" in said and "3 to copy" in said and "Would copy 3 files" in said

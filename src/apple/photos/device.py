@@ -17,6 +17,7 @@ goes on from what an earlier one copied, and a name two photos share stays with 
 does its Live Photo video).
 """
 import asyncio
+import calendar
 import csv
 import os
 import plistlib
@@ -49,13 +50,15 @@ CHUNK = 4 << 20
 class Item(NamedTuple):
     """A file to copy: kind (camera-roll or messages), key (what stays the same from run to run: the photo's id, or the backup's
     path), path (where the source has it), name (what to call it), taken (unix seconds, UTC; None to keep the file's own time),
-    and video (the path of a Live Photo's video, or None)."""
+    video (the path of a Live Photo's video, or None), and size (the photo's own file, in bytes, when the source says it without being
+    asked for each file)."""
     kind: str
     key: str
     path: str
     name: str
     taken: Optional[float]
     video: Optional[str] = None
+    size: Optional[int] = None
 
 
 def local_scratch() -> tempfile.TemporaryDirectory:
@@ -357,8 +360,9 @@ def roll_items(database: Path, source: Source) -> Tuple[List[Item], Dict[str, in
         attributes = {row[1] for row in db.execute("pragma table_info(ZADDITIONALASSETATTRIBUTES)")}
         original = "coalesce(x.ZORIGINALFILENAME, a.ZFILENAME)" if "ZORIGINALFILENAME" in attributes else "a.ZFILENAME"
         subtype = "a.ZKINDSUBTYPE" if "ZKINDSUBTYPE" in columns else "0"
+        size = "x.ZORIGINALFILESIZE" if "ZORIGINALFILESIZE" in attributes else "null"
         return db.execute(
-            f"select a.ZUUID, a.ZDIRECTORY, a.ZFILENAME, {original}, a.ZDATECREATED, {subtype}, a.ZTRASHEDSTATE "
+            f"select a.ZUUID, a.ZDIRECTORY, a.ZFILENAME, {original}, a.ZDATECREATED, {subtype}, a.ZTRASHEDSTATE, {size} "
             "from ZASSET a left join ZADDITIONALASSETATTRIBUTES x on x.ZASSET = a.Z_PK"
         ).fetchall()
 
@@ -370,7 +374,7 @@ def roll_items(database: Path, source: Source) -> Tuple[List[Item], Dict[str, in
     items: List[Item] = []
     left: Dict[str, int] = {}
     listed: Dict[str, List[str]] = {}
-    for uuid, folder, stored, name, created, kind, trashed in rows:
+    for uuid, folder, stored, name, created, kind, trashed, size in rows:
         if not (folder and stored):
             continue
         if not folder.endswith("/"):
@@ -392,12 +396,12 @@ def roll_items(database: Path, source: Source) -> Tuple[List[Item], Dict[str, in
             stem = os.path.splitext(stored)[0].lower()
             video = next((folder + here[stem + ending] for ending in (".mov", ".mp4") if stem + ending in here), None)
         taken = created + APPLE_EPOCH if created is not None else None
-        items.append(Item("camera-roll", uuid, folder + here[stored.lower()], name or stored, taken, video))
+        items.append(Item("camera-roll", uuid, folder + here[stored.lower()], name or stored, taken, video, size or None))
     return items, left
 
 
 def message_items(source: Source) -> List[Item]:
-    return [Item("messages", path, path, posixpath.basename(path), when) for path, when in source.attachments()]
+    return [Item("messages", path, path, posixpath.basename(path), when, size=source.where("MediaDomain", path)[1]) for path, when in source.attachments()]
 
 
 def read_database(source: Source, scratch: Path) -> Path:
@@ -582,7 +586,7 @@ def list_command() -> None:
         typer.echo("\t".join((device.serial, device.connection, device.name, device.model, device.ios)))
 
 
-def copy_from(source: Source, destination: Path, messages: bool, dry: bool) -> Pulled:
+def copy_from(source: Source, destination: Path, messages: bool, dry: bool, keep: Callable[[List[Item], Source], List[Item]] = lambda items, source: items) -> Pulled:
     say = lambda text: typer.echo(text, err=True)  # noqa: E731
     received: Optional[Source] = None
     if messages:
@@ -601,12 +605,50 @@ def copy_from(source: Source, destination: Path, messages: bool, dry: bool) -> P
             raise typer.BadParameter("--messages needs a backup or the device: a Media folder has no Messages in it")
     with local_scratch() as scratch:
         items = gather(source, received, Path(scratch), say)
+    items = keep(items, source)
     if received is not None and received is not source:  # the camera roll comes from the device; Messages from the backup made of it
         rolled = [item for item in items if item.kind == "camera-roll"]
         done = pull(source, destination, rolled, dry, say)
         more = pull(received, destination, [item for item in items if item.kind == "messages"], dry, say)
         return Pulled(done.copied + more.copied, done.present + more.present, done.failed + more.failed, done.size + more.size)
     return pull(source, destination, items, dry, say)
+
+
+SAME_MOMENT = 2  # seconds: a library's date and the device's for the same photo, which the library rounds, differ by less
+
+
+def not_held(libraries: List[Path], say: Callable[[str], None]) -> Callable[[List[Item], Source], List[Item]]:
+    """What of the items to copy the libraries do not clearly hold already, so that only that is copied. A photo is held when a library
+    (any of them: one near the end of a year can be filed in the next) has a file of the very same size with the photo's name or its
+    time to the second. One of that size at another time or with another name is copied all the same, and the import, which compares
+    the bytes, settles it; nothing is left out on a guess. A Live Photo's video goes with its photo."""
+
+    def keep(items: List[Item], source: Source) -> List[Item]:
+        by_size: Dict[str, List[Tuple[float, str]]] = {}
+        progress = Progress()
+        for number, library in enumerate(libraries, 1):
+            progress.update(f"Reading what the libraries hold: {number}/{len(libraries)}", always=True, detail=library.name)
+            try:
+                held = pp.library_photos(library)
+            except pp.PowerPhotosError as error:
+                progress.clear()
+                say(f"{library.name} cannot be read, so what it holds is copied again: {error}")
+                continue
+            for when, size, name in held.visible + held.hidden + held.trashed:
+                by_size.setdefault(size, []).append((calendar.timegm(time.strptime(when, "%Y-%m-%d %H:%M:%S")), name.lower()))
+        progress.clear()
+        wanted, there = [], 0
+        for item in items:
+            size = item.size if item.size is not None else (source.size(item.path) if item.kind == "camera-roll" else None)
+            same = by_size.get(str(size), []) if size else []
+            if any(name == item.name.lower() or (item.taken is not None and abs(when - item.taken) <= SAME_MOMENT) for when, name in same):
+                there += 1
+            else:
+                wanted.append(item)
+        say(f"{there:,} of them the libraries hold already (a file of the same size, and name or time): not copied; {len(wanted):,} to copy")
+        return wanted
+
+    return keep
 
 
 def kinds_by_year(media: Path) -> set:
@@ -690,7 +732,7 @@ def import_command(
     else:
         source = open_source(from_backup, from_folder, device, connection and connection.value)
         try:
-            result = copy_from(source, media, messages, dry)
+            result = copy_from(source, media, messages, dry, not_held(sorted(set(libraries.values())), lambda text: typer.echo(text, err=True)))
         finally:
             source.close()
         report(result)
