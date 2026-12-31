@@ -59,3 +59,9 @@ def icloud(tmp_path, monkeypatch):
     yield ICloud
     monkeypatch.undo()
     time.tzset()
+
+
+@pytest.fixture(autouse=True)
+def fake_ffmpeg(monkeypatch):
+    """The ffmpeg the commands find is tests/fakes/ffmpeg, never the real one imageio-ffmpeg brings."""
+    monkeypatch.setenv("IMAGEIO_FFMPEG_EXE", str(REPO / "tests" / "fakes" / "ffmpeg"))

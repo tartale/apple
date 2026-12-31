@@ -9,15 +9,16 @@ import json
 import os
 import shlex
 import sys
+import tempfile
 import time
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Callable, List, NamedTuple, Optional, Tuple
 
 import typer
 
-from apple.photos import exif, folder_photos, matching, split_plan
+from apple.photos import convert, exif, folder_photos, matching, split_plan
 from apple.photos import powerphotos as pp
 from apple.photos.common import is_dry_run
 from apple.photos.progress import Progress, duration
@@ -549,6 +550,10 @@ def import_found_command(
     until: Annotated[Optional[datetime], typer.Option(help="Only photos up to and including this date (YYYY-MM-DD).", formats=DateFormat)] = None,
     media: Annotated[Media, typer.Option(help="Photos, videos or both.")] = Media.all,
     format: Annotated[DiffFormat, typer.Option(help="text: aligned columns. csv and json: one record per photo.")] = DiffFormat.text,
+    convert_videos: Annotated[
+        bool,
+        typer.Option("--convert/--no-convert", help="Convert a video Photos cannot read (MPEG-1 or MPEG-2, or an AVI with another codec than Motion JPEG and the like, as ffmpeg finds) into MP4 to import it, dated as the original, which is left as it is."),
+    ] = True,
     batch_size: Annotated[
         str,
         typer.Option(help="Import this much at a time, asking Photos for one import per batch and waiting for the library to settle after each: a number of photos (500; a Live Photo's two files are one) or a size (20GB, decimal units, by the size of each photo's own file, so a Live Photo's video is not counted). A photo bigger than the size is a batch of its own. 0 imports everything in one go."),
@@ -557,7 +562,7 @@ def import_found_command(
         float,
         typer.Option(min=0, help="Minutes to wait, after each batch, for the library to stop changing before the next one goes anyway. 0 does not wait."),
     ] = SETTLE_MINUTES,
-) -> None:
+) -> Optional["Totals"]:
     """Import photo and video files into a library through Photos' own import.
 
     The files are a folder's, or those a list says where to find (what `apple photos find` wrote, with its paths translated
@@ -605,7 +610,7 @@ def import_found_command(
                     if totals.imported and not dry:
                         wait_until_settled(path, settle_timeout, lambda text: typer.echo(text, err=True))  # so that the library's database shows what was just imported
                 listed = folder_listing([one], path if only_missing else None, since, until, media, match, refresh, explain, destination, ignore_trash, name, prefer)
-                done = import_listed(listed, str(one), destination, path, dry, [], since, until, media, format, name, limit, session, True, format == DiffFormat.text, settle_timeout)
+                done = import_listed(listed, str(one), destination, path, dry, [], since, until, media, format, name, limit, session, True, format == DiffFormat.text, settle_timeout, convert_videos)
                 totals = totals + done
                 if done.errors and number < len(folders):
                     typer.echo(f"Stopped after folder {number} of {len(folders)}, which had errors; not reached: {', '.join(str(left) for left in folders[number:])}", err=True)
@@ -615,14 +620,15 @@ def import_found_command(
         if format != DiffFormat.text:
             print_recover(totals.rows, format)
         finish(totals, dry)
-        return
+        return totals
     mapping = parse_map(map_paths)
     listed = load_list(source)
     if prefer != Prefer.none:
         listed = prefer_for_list(listed, mapping, path, prefer, match, since, until, media, name)
-    done = import_listed(listed, source, destination, path, dry, mapping, since, until, media, format, name, limit)
+    done = import_listed(listed, source, destination, path, dry, mapping, since, until, media, format, name, limit, converting=convert_videos)
     if done is not None:
         finish(done, dry)
+    return done
 
 
 def prefer_for_list(listed: List[dict], mapping: List[tuple], library: Path, prefer: Prefer, match: matching.Mode,
@@ -669,15 +675,18 @@ def prefer_for_list(listed: List[dict], mapping: List[tuple], library: Path, pre
 
 class Totals(NamedTuple):
     """What an import came to, for one source or all of them: the rows listed, how many of those Photos already had, how many it
-    imported, how many failed, and whether anything was to be imported."""
+    imported, how many failed, whether anything was to be imported, and how many Photos was given but did not import (it took them
+    for what it has, or could not read them: the two look the same from here)."""
     rows: list
     already: int
     imported: int
     errors: int
     hits: bool
+    declined: int = 0
 
     def __add__(self, other: "Totals") -> "Totals":
-        return Totals(self.rows + other.rows, self.already + other.already, self.imported + other.imported, self.errors + other.errors, self.hits or other.hits)
+        return Totals(self.rows + other.rows, self.already + other.already, self.imported + other.imported, self.errors + other.errors,
+                      self.hits or other.hits, self.declined + other.declined)
 
 
 NO_TOTALS = Totals([], 0, 0, 0, False)
@@ -756,6 +765,45 @@ def without_empty_videos(found: List[Found]) -> Tuple[List[Found], List[Found]]:
     return [item for item in found if item not in empty], empty
 
 
+def converted_where_needed(found: List[Found], folder: Path, library: Path) -> Tuple[List[Found], List[Found]]:
+    """(found with each video Photos cannot read replaced by an MP4 of it made in folder (see convert), the videos of found whose MP4 the
+    library holds already). A conversion is named for the original with .mp4 and dated as it, to the second, so a video of that name
+    and date in the library is the MP4 an earlier run imported: it is not converted and imported again."""
+    candidates = [item for item in found if convert.may_need(Path(item.files[0]))]
+    if not candidates:
+        return found, []
+    try:
+        photos = pp.library_photos(library)
+        held = {(key[2].lower(), key[0]) for key in photos.visible + photos.hidden}
+    except pp.PowerPhotosError:
+        held = set()
+
+    def converted_before(original: Path) -> bool:
+        when = int(original.stat().st_mtime)
+        return any((f"{original.stem}.mp4".lower(), datetime.fromtimestamp(when + delta, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")) in held for delta in (-1, 0, 1))
+
+    out, there, said = [], [], []
+    for item in found:
+        original = Path(item.files[0])
+        try:
+            if item in candidates and convert.needs_converting(original):
+                if converted_before(original):
+                    there.append(item)
+                    continue
+                made = convert.convert(original, folder)
+                out.append(item._replace(files=[str(made)] + item.files[1:], size=made.stat().st_size))
+                said.append(f"  {original} -> {made.name}")
+                continue
+        except convert.Failed as error:
+            said.append(f"  {original}: could not be converted ({error})")
+        out.append(item)
+    if said:
+        typer.echo("Converted into MP4, as Photos cannot read them as they are:\n" + "\n".join(said), err=True)
+    if there:
+        typer.echo(f"{count(len(there), 'video')} Photos cannot read as they are the library holds already as MP4 (converted by an earlier run): not imported again", err=True)
+    return out, there
+
+
 def say_empty(empty: List[Found], what: str) -> None:
     if empty:
         typer.echo(f"{count(len(empty), 'empty video')} (a recording that failed: no picture in it) {what}:\n" + "\n".join(f"  {item.files[0]}" for item in empty), err=True)
@@ -764,9 +812,10 @@ def say_empty(empty: List[Found], what: str) -> None:
 def finish(totals: Totals, dry: bool) -> None:
     """The last line of an import, from what it came to, and its exit status."""
     missing = len(totals.rows) - totals.already
-    skipped = missing - totals.imported - totals.errors  # no original was found, or the answer was no
+    skipped = missing - totals.imported - totals.errors - totals.declined  # no original was found, or the answer was no
     typer.echo(
-        f"Imported {totals.imported} of {missing} missing files; {count(totals.errors, 'error')}, {skipped} skipped"
+        f"Imported {totals.imported} of {missing} missing files; {count(totals.errors, 'error')}, "
+        + (f"{totals.declined} not imported by Photos (listed above), " if totals.declined else "") + f"{skipped} skipped"
         + (" [dry run]" if dry and totals.hits else ""),
         err=True,
     )
@@ -776,7 +825,8 @@ def finish(totals: Totals, dry: bool) -> None:
 
 def import_listed(listed: List[dict], list_name: str, target: Optional[str], path: Path, dry: bool, mapping: List[tuple],
                   since: Optional[datetime], until: Optional[datetime], media: Media, format: DiffFormat, name_filter: Optional[List[str]] = None, batch_size: BatchLimit = BatchLimit(photos=500),
-                  session: Optional[PhotosSession] = None, late_checks: bool = False, show_rows: bool = True, settle_minutes: float = SETTLE_MINUTES) -> Optional[Totals]:
+                  session: Optional[PhotosSession] = None, late_checks: bool = False, show_rows: bool = True, settle_minutes: float = SETTLE_MINUTES,
+                  converting: bool = True) -> Optional[Totals]:
     """Import the originals the listed rows (from read_list) say where to find, as import does, into the library target (at
     path) unless dry: a list's rows and a folder's files are imported the same way. list_name is what the rows came from. session
     is the Photos to use (one is made and put away here without it); late_checks leaves the check that a folder's files exist to
@@ -784,6 +834,8 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
     none of the originals are (nothing was done, and nothing is summed up)."""
     progress = Progress()
     own_session = session is None
+    pp.SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
+    scratch = tempfile.TemporaryDirectory(dir=pp.SCRATCH_ROOT)  # the MP4s of videos Photos cannot read, until Photos has imported them
     session = session or PhotosSession(path)
     rows, hits, unreachable, denied, forced = [], [], {}, [], []
     if listed and not any(entry["files"] for entry in listed):
@@ -830,6 +882,7 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
         typer.echo(f"{len(denied)} file{'' if len(denied) == 1 else 's'} cannot be read (permission denied), so nothing was imported for them:\n" + "\n".join(f"  {path}" for path in denied), err=True)
     imported = already = 0
     skipped: List[Found] = []
+    short: List[tuple] = []  # (how many Photos did not import, the batch they were of)
     errors = len(denied)
     if forced:
         typer.echo(f"{'Would write' if dry else 'Writing'} {count(len(forced), 'preferred file')} beside the photos they are preferred to, and {'would move' if dry else 'moving'} those to Recently Deleted:", err=True)
@@ -860,11 +913,16 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
                             run, empty = without_empty_videos(run)
                             left -= len(empty)
                             say_empty(empty, "not imported")
+                            if converting:
+                                run, converted_already = converted_where_needed(run, Path(scratch.name), path)
+                                already += len(converted_already)
+                                left -= len(converted_already)
                             before = len(skipped)
                             done = import_unstuck(run, session, skipped) if run else 0
                             imported += done
                             errors += len(skipped) - before
-                            already += max(len(run) - done - (len(skipped) - before), 0)  # Photos had these: they were not missing after all
+                            if len(run) - done - (len(skipped) - before) > 0:  # Photos took some for what it has, or could not read them
+                                short.append((len(run) - done - (len(skipped) - before), run))
                             left -= len(run)
                             if len(runs) > 1:
                                 typer.echo(f"Batch {number} of {len(runs)}: Photos imported {done} of {len(run)} ({len(plain) - left} of {len(plain)} photos so far)", err=True)
@@ -889,9 +947,28 @@ def import_listed(listed: List[dict], list_name: str, target: Optional[str], pat
         finally:
             if own_session:
                 session.close()
+    scratch.cleanup()
     if hits and dry and len(batches_of(hits, batch_size)) > 1:
         typer.echo(f"Would import {len(hits)} photos in {len(batches_of(hits, batch_size))} batches of at most {batch_size}, waiting for the library to settle after each [dry run]", err=True)
-    return Totals(rows, already, imported, errors, bool(hits))
+    declined = []
+    if short:
+        # what Photos was given and did not import is told by looking for each file in the library: Photos keeps a file's name and size
+        wait_until_settled(path, settle_minutes, lambda text: typer.echo(text, err=True))
+        try:
+            photos = pp.library_photos(path)
+            held = {(key[2].lower(), key[1]) for key in photos.visible + photos.hidden}
+        except pp.PowerPhotosError:
+            held = set()
+        given = [item for _, run in short for item in run]
+        absent = [item for item in given if (Path(item.files[0]).name.lower(), str(item.size)) not in held]
+        missed = sum(n for n, _ in short)
+        declined = absent if len(absent) <= missed else absent[:missed]
+        already += missed - len(declined)
+        if absent:
+            which = "" if len(absent) <= missed else f" of these {len(absent)} (which ones, its library does not say yet)"
+            typer.echo(f"Photos did not import {count(len(declined), 'file')}{which} it was given: it took them for photos it has, or could not "
+                       "read them (it says which when it shows a list of files it cannot import):\n" + "\n".join(f"  {item.files[0]}" for item in absent), err=True)
+    return Totals(rows, already, imported, errors, bool(hits), len(declined))
 
 
 def print_recover(rows: list, format: DiffFormat) -> None:

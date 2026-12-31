@@ -23,6 +23,7 @@ import csv
 import os
 import plistlib
 import posixpath
+import re
 import shutil
 import sqlite3
 import sys
@@ -416,8 +417,28 @@ def roll_items(database: Path, source: Source) -> Tuple[List[Item], Dict[str, in
     return items, left
 
 
+STILLS = (".heic", ".jpg", ".jpeg")  # the photo of a Live Photo
+CLIPS = (".mov", ".mp4")  # and its video
+
+
 def message_items(source: Source) -> List[Item]:
-    return [Item("messages", path, path, posixpath.basename(path), when, size=source.where("MediaDomain", path)[1]) for path, when in source.attachments()]
+    """What Messages received, one item for each: a Live Photo, which Messages keeps as a photo and a video of the same name in the same
+    attachment folder, is one item, the photo with its video, as the camera roll's is, so that the two are copied, named and imported
+    together and Photos makes one Live Photo of them again."""
+    received = list(source.attachments())
+    by_folder: Dict[Tuple[str, str], Dict[str, str]] = {}
+    for path, _ in received:
+        stem, ending = posixpath.splitext(path)
+        by_folder.setdefault((posixpath.dirname(path), posixpath.basename(stem).lower()), {})[ending.lower()] = path
+    video_of, videos = {}, set()
+    for endings in by_folder.values():
+        still = next((endings[ending] for ending in STILLS if ending in endings), None)
+        clip = next((endings[ending] for ending in CLIPS if ending in endings), None)
+        if still and clip:
+            video_of[still] = clip
+            videos.add(clip)
+    return [Item("messages", path, path, posixpath.basename(path), when, video_of.get(path), source.where("MediaDomain", path)[1])
+            for path, when in received if path not in videos]
 
 
 def read_database(source: Source, scratch: Path) -> Path:
@@ -674,6 +695,15 @@ def copy_from(source: Source, destination: Path, messages: bool, dry: bool, keep
     return pull(source, destination, items, dry, say)
 
 
+BIG_FILE = 2**32  # an older iOS can keep a file's size in 32 bits: one over 2 GB is recorded below 0, one over 4 GB as 4 GB less
+NUMBERED = re.compile(r"-\d+(?=\.[^.]+$)")  # what a name gets when another file of its name was there: IMG_0001-2.JPG
+
+
+def without_number(name: str) -> str:
+    """A file name in lower case without the -2 (-3, ...) that a copy into a folder that had its name gives it."""
+    return NUMBERED.sub("", name.lower())
+
+
 SAME_MOMENT = 2  # seconds: a library's date and the device's for the same photo, which the library rounds, differ by less
 
 
@@ -707,7 +737,7 @@ def not_held(libraries: Dict[str, Path], split: bool, first: Optional[datetime],
                         say(f"{libraries[name].name} cannot be read, so what it holds is copied again: {error}")
                         return read[name]
                     for when, size, file_name in held.visible + held.hidden + held.trashed:
-                        read[name].setdefault(size, []).append((calendar.timegm(time.strptime(when, "%Y-%m-%d %H:%M:%S")), file_name.lower()))
+                        read[name].setdefault(size, []).append((calendar.timegm(time.strptime(when, "%Y-%m-%d %H:%M:%S")), without_number(file_name)))
             return read[name]
 
         def homes(item: Item) -> List[str]:
@@ -722,8 +752,9 @@ def not_held(libraries: Dict[str, Path], split: bool, first: Optional[datetime],
         wanted, there = [], 0
         for item in years:
             size = item.size if item.size is not None else (source.size(item.path) if item.kind == "camera-roll" else None)
-            same = [entry for home in homes(item) for entry in held_by(home).get(str(size), [])] if size else []
-            if any(name == item.name.lower() or (item.taken is not None and abs(when - item.taken) <= SAME_MOMENT) for when, name in same):
+            sizes = [size] + [size + BIG_FILE] * (0 <= size < BIG_FILE) + [size % BIG_FILE] * (size < 0) if size else []
+            same = [entry for home in homes(item) for each in sizes for entry in held_by(home).get(str(each), [])]
+            if any(name == without_number(item.name) or (item.taken is not None and abs(when - item.taken) <= SAME_MOMENT) for when, name in same):
                 there += 1
             else:
                 wanted.append(item)
@@ -793,6 +824,7 @@ def import_command(
     no_pull: bool = typer.Option(False, "--no-pull", help="Import what an earlier run copied into --work-dir, without reading the device again (it need not be plugged in). Not with the options that say where to copy from."),
     diff_mode: str = typer.Option("content=identical,filename=ignore", "--diff-mode", help="How a photo the library has is told (see `diff --help`). By default the same bytes, whatever its name: a library made from the device before may have them under another name, and Photos gives a date a second or an hour off."),
     batch_size: str = typer.Option("500", help="As for `import`."),
+    convert_videos: bool = typer.Option(True, "--convert/--no-convert", help="As for `import`: a video Photos cannot read is converted into MP4 to import it."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Copy and import nothing; say what would be. Same as DRY_RUN=true."),
 ) -> None:
     """[macOS only, to import] Copy the photos and videos of an iPhone or iPad (as `device pull` does) and import into Photos those the
@@ -844,10 +876,12 @@ def import_command(
     for name, kind, year in targets:
         typer.echo(f"== {name or destination}", err=True)
         try:
-            import_found_command(
-                [str(media)], str(libraries[name]), diff_mode=diff_mode, batch_size=batch_size, dry_run=dry, media=Media(kind),
+            done = import_found_command(
+                [str(media)], str(libraries[name]), diff_mode=diff_mode, batch_size=batch_size, dry_run=dry, media=Media(kind), convert_videos=convert_videos,
                 since=datetime(year, 1, 1) if year else first, until=datetime(year, 12, 31) if year else last,
             )
+            if done is not None and done.declined:
+                left.append(f"{done.declined} that Photos did not import into {name or destination} (named above)")
         except typer.Exit as stop:
             if stop.exit_code:
                 typer.echo(f"Stopped at {name or destination}: run this again to go on from there ({work_dir} is kept).", err=True)
