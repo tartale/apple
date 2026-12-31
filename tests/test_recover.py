@@ -696,12 +696,43 @@ def test_a_failed_import_is_an_error_and_exits_1(mac, monkeypatch, tmp_path):
     assert "Imported 0 of 2 missing files; 1 error, 1 skipped" in result.output
 
 
-def test_photos_photos_already_had_are_not_missing(mac, monkeypatch, tmp_path):
-    placeholders(mac)
-    folder = found_folder(tmp_path)
+def photos_takes(monkeypatch, mac, lands):
+    """A Photos that imports the files it is given whose names are in lands into Source, and says it imported only those it was told
+    to take of them (`take`); the rest it does not import (it has them, or cannot read them)."""
+
+    def import_files(found, force=False, timeout=None):
+        held = [(key[0], int(key[1]), key[2]) for key in pp.library_photos(mac.libraries["Source"]).visible.elements()]
+        arriving = [(WHEN, os.stat(item.files[0]).st_size, Path(item.files[0]).name) for item in found if Path(item.files[0]).name in lands]
+        add_photos(mac.libraries["Source"], held + arriving)
+        return sum(1 for item in found if Path(item.files[0]).name in lands.get("take", lands))
+
+    monkeypatch.setattr(recover_module, "import_files", import_files)
+
+
+def test_what_photos_did_not_import_is_named_and_counted(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = tmp_path / "backup"
+    make_file(folder / "one.heic")
+    make_file(folder / "broken.mpeg", LATER, size=300)
     opened(monkeypatch, mac.libraries["Source"])
-    monkeypatch.setenv("FAKE_IMPORT_COUNT", "1")  # Photos took one of the two: it already had the other
-    assert "Imported 1 of 1 missing files; 0 errors, 0 skipped" in import_found(found_list(tmp_path, "--folders", str(folder))).output
+    photos_takes(monkeypatch, mac, {"one.heic": 1})
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source"])
+    text = " ".join(result.output.split())
+    assert result.exit_code == 0, result.output
+    assert "Photos did not import 1 file it was given" in text and "broken.mpeg" in text.split("did not import")[1]
+    assert "Imported 1 of 2 missing files; 0 errors, 1 not imported by Photos (listed above), 0 skipped" in text
+
+
+def test_what_photos_had_already_is_not_missing(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = tmp_path / "backup"
+    make_file(folder / "one.heic")
+    make_file(folder / "two.heic", LATER, size=300)
+    opened(monkeypatch, mac.libraries["Source"])
+    photos_takes(monkeypatch, mac, {"one.heic": 1, "two.heic": 1, "take": {"one.heic": 1}})  # two.heic it took for one it has: it is in the library
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source"])
+    text = " ".join(result.output.split())
+    assert result.exit_code == 0 and "did not import" not in text and "Imported 1 of 1 missing files; 0 errors, 0 skipped" in text
 
 
 def test_a_list_can_be_imported_from_the_paths_it_names(mac, monkeypatch, tmp_path):
@@ -1950,3 +1981,84 @@ def test_an_empty_recording_is_left_out_of_the_import_and_does_not_stop_it(mac, 
     assert result.exit_code == 0 and "1 empty video (a recording that failed: no picture in it) not imported" in said and "failed.MOV" in said
     assert [[Path(path).name for path in call[0]] for call in mac.calls("import-photos.applescript")] == [["real.MOV"]]
     assert "0 errors, 1 skipped" in said
+
+
+def video_folder(tmp_path):
+    """A folder of videos: a Video CD's MPEG, a camera's Motion JPEG AVI (Photos reads it), an AVI with an old codec, and a QuickTime file."""
+    folder = tmp_path / "videos"
+    for name, content, when in (("vcd.mpeg", b"\x00\x00\x01\xba vcd", "2003-10-04 08:00:00"), ("camera.avi", b"RIFF....AVI MJPG", WHEN),
+                                ("old.avi", b"RIFF....AVI DIV3", LATER), ("phone.mov", __import__("exif_files").video(0, media=40000), WHEN)):
+        make_file(folder / name, when)
+        (folder / name).write_bytes(content)
+        os.utime(folder / name, (unix(when), unix(when)))
+    return folder
+
+
+def photos_gets(monkeypatch):
+    """What Photos is given: the name, bytes and modification time of each file, kept as it is handed over."""
+    given = []
+
+    def import_files(found, force=False, timeout=None):
+        for item in found:
+            path = Path(item.files[0])
+            given.append((path.name, path.read_bytes(), int(path.stat().st_mtime)))
+        return len(found)
+
+    monkeypatch.setattr(recover_module, "import_files", import_files)
+    return given
+
+
+def test_a_video_photos_cannot_read_is_converted_into_mp4_dated_as_the_original(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = video_folder(tmp_path)
+    opened(monkeypatch, mac.libraries["Source"])
+    given = photos_gets(monkeypatch)
+    monkeypatch.setenv("FAKE_FFMPEG_LOG", str(tmp_path / "ffmpeg.log"))
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--all"])
+    text = " ".join(result.output.split())
+    assert result.exit_code == 0, result.output
+    assert sorted(name for name, _, _ in given) == ["camera.avi", "old.mp4", "phone.mov", "vcd.mp4"]  # the Motion JPEG AVI Photos reads as it is
+    assert dict((name, data) for name, data, _ in given)["vcd.mp4"] == b"MP4:\x00\x00\x01\xba vcd"
+    assert dict((name, when) for name, _, when in given)["vcd.mp4"] == unix("2003-10-04 08:00:00")
+    assert "Converted into MP4, as Photos cannot read them as they are" in text and "vcd.mpeg -> vcd.mp4" in text
+    assert len((tmp_path / "ffmpeg.log").read_text().splitlines()) == 2 and "creation_time=2003-10-04T08:00:00Z" in (tmp_path / "ffmpeg.log").read_text()
+    assert "-map_metadata 0" in (tmp_path / "ffmpeg.log").read_text() and "comment=converted from vcd.mpeg (8 bytes)" in (tmp_path / "ffmpeg.log").read_text()
+    assert (folder / "vcd.mpeg").read_bytes() == b"\x00\x00\x01\xba vcd"  # the original as it was
+    assert not list(recover_module.pp.SCRATCH_ROOT.glob("*/vcd.mp4"))  # the MP4 is gone once Photos has it
+
+
+def test_with_no_convert_the_videos_go_as_they_are(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = video_folder(tmp_path)
+    opened(monkeypatch, mac.libraries["Source"])
+    given = photos_gets(monkeypatch)
+    monkeypatch.setenv("FAKE_FFMPEG_LOG", str(tmp_path / "ffmpeg.log"))
+    plain = runner.invoke(app, ["photos", "import", str(folder), "Source", "--all", "--no-convert"])
+    assert plain.exit_code == 0 and sorted(name for name, _, _ in given) == ["camera.avi", "old.avi", "phone.mov", "vcd.mpeg"]
+    assert not (tmp_path / "ffmpeg.log").exists()
+
+
+def test_a_video_ffmpeg_cannot_convert_is_named_and_given_to_photos_as_it_is(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [])
+    folder = tmp_path / "videos"
+    make_file(folder / "bad.mpg")
+    (folder / "bad.mpg").write_bytes(b"\x00\x00\x01\xba BROKEN")
+    opened(monkeypatch, mac.libraries["Source"])
+    given = photos_gets(monkeypatch)
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--all"])
+    assert result.exit_code == 0 and "bad.mpg: could not be converted (" in " ".join(result.output.split())
+    assert [name for name, _, _ in given] == ["bad.mpg"]
+
+
+def test_a_video_converted_and_imported_by_an_earlier_run_is_not_converted_again(mac, monkeypatch, tmp_path, settled):
+    add_photos(mac.libraries["Source"], [("2003-10-04 08:00:00", 999, "vcd.mp4"), ("2005-01-01 00:00:00", 999, "old.mp4")])  # vcd.mp4 from a run before; old.mp4 another date
+    folder = video_folder(tmp_path)
+    opened(monkeypatch, mac.libraries["Source"])
+    given = photos_gets(monkeypatch)
+    monkeypatch.setenv("FAKE_FFMPEG_LOG", str(tmp_path / "ffmpeg.log"))
+    result = runner.invoke(app, ["photos", "import", str(folder), "Source", "--all"])
+    text = " ".join(result.output.split())
+    assert result.exit_code == 0, result.output
+    assert sorted(name for name, _, _ in given) == ["camera.avi", "old.mp4", "phone.mov"]  # old.avi's MP4 is not the one of that other date
+    assert "1 video Photos cannot read as they are the library holds already as MP4 (converted by an earlier run): not imported again" in text
+    assert len((tmp_path / "ffmpeg.log").read_text().splitlines()) == 1

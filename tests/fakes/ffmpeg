@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Stands in for ffmpeg (the tests name it in IMAGEIO_FFMPEG_EXE). With no output, it describes the input as ffmpeg does, from how the test
+made it: an MPEG program stream (starts 00 00 01 BA) holds MPEG-1 video, an AVI (RIFF) Motion JPEG if MJPG is in it and an old codec
+otherwise, anything else it cannot read. With an output (the last argument) it writes MP4: plus the input's bytes, and logs the call to
+$FAKE_FFMPEG_LOG; an input with BROKEN in it fails as ffmpeg does."""
+import os
+import sys
+
+arguments = sys.argv[1:]
+source = arguments[arguments.index("-i") + 1]
+data = open(source, "rb").read()
+if arguments[-1] == source:  # nothing to write: describe the input
+    if data.startswith(b"\x00\x00\x01\xba"):
+        sys.stderr.write(f"Input #0, mpeg, from '{source}':\n  Duration: 00:00:06.76\n  Stream #0:0[0x1e0]: Video: mpeg1video, yuv420p, 352x240\n  Stream #0:1[0x1c0]: Audio: mp2, 44100 Hz\n")
+    elif data.startswith(b"RIFF"):
+        codec = "mjpeg (MJPG / 0x47504A4D)" if b"MJPG" in data else "msmpeg4v3 (DIV3 / 0x33564944)"
+        sys.stderr.write(f"Input #0, avi, from '{source}':\n  Stream #0:0: Video: {codec}, yuvj420p, 640x480\n")
+    else:
+        sys.stderr.write(f"{source}: Invalid data found when processing input\n")
+    sys.stderr.write("At least one output file must be specified\n")
+    sys.exit(1)
+target = arguments[-1]
+if os.environ.get("FAKE_FFMPEG_LOG"):
+    with open(os.environ["FAKE_FFMPEG_LOG"], "a") as log:
+        log.write(" ".join(arguments) + "\n")
+if b"BROKEN" in data:
+    sys.stderr.write(f"{source}: Invalid data found when processing input\n")
+    sys.exit(1)
+with open(target, "wb") as out:
+    out.write(b"MP4:" + data)
