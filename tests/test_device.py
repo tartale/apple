@@ -651,7 +651,7 @@ def test_a_live_photo_received_in_messages_whose_photo_the_library_has_is_not_co
     holder = tmp_path / "libraries"
     holder.mkdir()
     add_photos(make_library(holder, "lib", 19607), [("2024-06-23 01:44:59", 9, "IMG_9.HEIC")])
-    backup = make_backup(tmp_path / "backup", make_media(tmp_path / "Media", []), {"3e/14/X/IMG_9.HEIC": (b"its photo", "2024-06-23 01:44:59"), "3e/14/X/IMG_9.MOV": (b"its video", "2024-06-23 01:44:59")})
+    backup = make_backup(tmp_path / "backup", make_media(tmp_path / "Media", []), {"3e/14/X/IMG_9.HEIC": (b"its photo", "2024-06-23 01:44:59"), "3e/14/X/IMG_9.MOV": (b"its longer video", "2024-06-23 01:44:59")})
     source = device_module.BackupSource(backup)
     keep = device_module.not_held({"": holder / "lib.photoslibrary"}, False, None, None, lambda text: None)(device_module.message_items(source), source)
     assert keep == []  # the video goes with its photo, which the library has
