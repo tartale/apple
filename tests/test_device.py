@@ -574,3 +574,22 @@ def test_an_empty_recording_is_not_kept(tmp_path):
     said = " ".join(result.output.split())
     assert result.exit_code == 0 and "1 empty video (a recording that failed: no picture in it), not kept: DCIM/101APPLE/IMG_0008.MOV" in said
     assert sorted(tree(tmp_path / "out")) == ["camera-roll/2019/IMG_0006.MOV"] and "Copied 1 files" in said
+
+
+def test_a_photo_is_filed_and_dated_by_its_own_date_as_photos_will_date_it(tmp_path):
+    from exif_files import jpeg_taken, video
+    media = tmp_path / "Media"
+    edited = ("U1", "DCIM/100APPLE", "IMG_0001.JPG", "IMG_0001.JPG", "2021-11-20 12:00:00", False, False, True, b"")  # the date was changed on the device
+    clip = ("U2", "DCIM/100APPLE", "IMG_0002.MOV", "IMG_0002.MOV", "2021-11-20 12:00:00", False, False, True, video(0, "2023-02-24T00:00:37+0000"))
+    plain = ("U3", "DCIM/100APPLE", "IMG_0003.MOV", "IMG_0003.MOV", "2019-06-01 08:00:00", False, False, True, video(0))  # no date of its own
+    make_media(media, [edited, clip, plain])
+    jpeg_taken(media / "DCIM/100APPLE/IMG_0001.JPG", "2020:05:26 17:46:29", 0, offset="+00:00")
+    result = pull(tmp_path / "out", "--from-folder", media)
+    assert result.exit_code == 0, result.output
+    assert sorted(tree(tmp_path / "out")) == ["camera-roll/2019/IMG_0003.MOV", "camera-roll/2020/IMG_0001.JPG", "camera-roll/2023/IMG_0002.MOV"]
+    assert int(os.stat(tmp_path / "out/camera-roll/2020/IMG_0001.JPG").st_mtime) == unix("2020-05-26 17:46:29")
+    assert int(os.stat(tmp_path / "out/camera-roll/2023/IMG_0002.MOV").st_mtime) == unix("2023-02-24 00:00:37")
+    assert int(os.stat(tmp_path / "out/camera-roll/2019/IMG_0003.MOV").st_mtime) == unix("2019-06-01 08:00:00")  # the device's date
+    assert not (tmp_path / "out" / ".incoming").exists()
+    again = pull(tmp_path / "out", "--from-folder", media)  # a rerun finds them where they were filed
+    assert again.exit_code == 0 and "3 were there already" in again.output and "Copied 0 files" in again.output
