@@ -157,3 +157,4 @@ def test_a_long_run_says_how_far_it_got(mac, camera, monkeypatch):
     assert "Source: 2 of 3 dates given to Photos" in result.output and "Source: 3 of 3 dates given to Photos" in result.output
     assert [len(call[0]) for call in mac.calls("redate-photos.applescript")] == [2, 1]
     assert dates(mac)["trip 003.jpg"] == "2004-01-01 10:00:00"
+    assert "Source: Photos set 3 of 3 dates" in said(result)  # counted over every batch
