@@ -782,21 +782,26 @@ def converted_where_needed(found: List[Found], folder: Path, library: Path) -> T
         when = int(original.stat().st_mtime)
         return any((f"{original.stem}.mp4".lower(), datetime.fromtimestamp(when + delta, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")) in held for delta in (-1, 0, 1))
 
-    out, there, said = [], [], []
+    out, there, said, unreadable = [], [], [], []
     for item in found:
         original = Path(item.files[0])
         try:
-            if item in candidates and convert.needs_converting(original):
+            need = convert.needs_converting(original) if item in candidates else None
+            if need == convert.UNREADABLE:
+                unreadable.append(str(original))
+            elif need:
                 if converted_before(original):
                     there.append(item)
                     continue
-                made = convert.convert(original, folder)
+                made = convert.convert(original, folder, rewrap=need == convert.REWRAP)
                 out.append(item._replace(files=[str(made)] + item.files[1:], size=made.stat().st_size))
-                said.append(f"  {original} -> {made.name}")
+                said.append(f"  {original} -> {made.name}" + (" (an MP4 already, only named as MPEG: rewrapped, not encoded again)" if need == convert.REWRAP else ""))
                 continue
         except convert.Failed as error:
             said.append(f"  {original}: could not be converted ({error})")
         out.append(item)
+    if unreadable:
+        typer.echo(f"ffmpeg cannot read {count(len(unreadable), 'video')} either, so they go to Photos as they are:\n" + "\n".join(f"  {path}" for path in unreadable), err=True)
     if said:
         typer.echo("Converted into MP4, as Photos cannot read them as they are:\n" + "\n".join(said), err=True)
     if there:
