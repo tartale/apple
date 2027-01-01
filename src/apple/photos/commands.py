@@ -3,7 +3,7 @@ from typing import Annotated
 
 import typer
 
-from apple.photos import device, library_commands, library_upgrade, recover, stage, trash
+from apple.photos import device, library_commands, library_upgrade, recover, redate, stage, trash
 from apple.photos.backup import run as backup_run
 from apple.photos.organize import run as organize_run
 
@@ -47,6 +47,7 @@ app.command("missing")(recover.missing_command)
 app.command("find")(recover.find_command)
 app.command("import")(recover.import_found_command)
 app.command("stage")(stage.stage_command)
+app.command("redate")(redate.redate_command)
 device_app = typer.Typer(help="Copy the photos of an iPhone or iPad, over USB or from a backup, and import them.", no_args_is_help=True)
 device_app.command("list")(device.list_command)
 device_app.command("pull")(device.pull_command)
