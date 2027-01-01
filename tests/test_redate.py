@@ -141,8 +141,19 @@ def test_a_group_s_libraries_are_redated_each_in_turn(mac, camera, monkeypatch, 
     monkeypatch.setattr(recover_module, "open_in_photos", lambda path: opened.append(path.name) or monkeypatch.setenv("FAKE_PHOTOS_LIBRARY", str(path)) or False)
     result = redate("Tom", "--name", "trip*", "--since", RESET, "--until", RESET, "--by", "1y", "--dry-run")
     assert result.exit_code == 0 and "4 photos to redate (into 2004)" in result.output and "Tom/photos-2018" in result.output
+    assert "Reading Tom/photos-2018 (2 of 2)" in result.output
     result = redate("Tom", "--name", "trip*", "--since", RESET, "--until", RESET, "--by", "1y")
     assert result.exit_code == 0, result.output
     assert opened == ["Source.photoslibrary", "photos-2018.photoslibrary"]
     assert [len(call[0]) for call in mac.calls("redate-photos.applescript")] == [3, 1]  # each library is given its own photos only
     assert {key[2]: key[0] for key in pp.library_photos(mac.libraries["photos-2018"]).visible}["trip 100.jpg"] == "2004-01-01 11:00:00"
+
+
+def test_a_long_run_says_how_far_it_got(mac, camera, monkeypatch):
+    from apple.photos import redate as redate_module
+    monkeypatch.setattr(redate_module, "BATCH", 2)
+    result = redate("Source", "--name", "trip*", "--by", "1y")
+    assert result.exit_code == 0, result.output
+    assert "Source: 2 of 3 dates given to Photos" in result.output and "Source: 3 of 3 dates given to Photos" in result.output
+    assert [len(call[0]) for call in mac.calls("redate-photos.applescript")] == [2, 1]
+    assert dates(mac)["trip 003.jpg"] == "2004-01-01 10:00:00"

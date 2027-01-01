@@ -28,6 +28,7 @@ from apple.photos.library_commands import DateFormat, NameOption, count, fail, w
 from apple.platform import require_macos
 
 DAY = 86400
+BATCH = 20  # dates given to Photos at a time, so that a long run says how far it got
 SAME = 1  # seconds: how far a date may be from the one asked for and count as set (the database keeps fractions)
 
 
@@ -120,7 +121,9 @@ def planned(libraries: List[Tuple[str, Path]], names: Optional[List[str]], since
     """The photos chosen in the libraries and their new dates (now None when no date for one can be told: no file, or files of different
     times). With --to, the earliest of all of them gets the date."""
     items = []
-    for label, path in libraries:
+    for number, (label, path) in enumerate(libraries, 1):
+        if len(libraries) > 1:
+            typer.echo(f"Reading {label} ({number} of {len(libraries)})", err=True)
         try:
             photos = pp.library_photos(path)
         except pp.PowerPhotosError as error:
@@ -146,16 +149,22 @@ def planned(libraries: List[Tuple[str, Path]], names: Optional[List[str]], since
     return sorted(changes, key=lambda change: (change.name.lower(), change.library, change.was))
 
 
-def set_dates(changes: List[Change]) -> Tuple[int, List[str]]:
-    """Has Photos (with the library open) set each date; returns how many it set and the identifiers it did not find."""
+def set_dates(changes: List[Change], label: str) -> Tuple[int, List[str]]:
+    """Has Photos (with the library open) set each date, BATCH at a time, saying how far it got; returns how many it set and the
+    identifiers it did not find."""
     pp.SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
+    done, missing = 0, []
     with tempfile.TemporaryDirectory(dir=pp.SCRATCH_ROOT) as scratch:
         listing = Path(scratch) / "dates.txt"
-        listing.write_text("".join(
-            "\t".join([change.uuid] + [str(part) for part in time.localtime(change.now)[:6]]) + "\n" for change in changes), encoding="utf-8")
-        output = pp.run_applescript("redate-photos.applescript", str(listing))
-    missing = [line.split("\t", 1)[1] for line in output.splitlines() if line.startswith("missing\t")]
-    return int(output.rsplit(" ", 1)[-1]), missing
+        for start in range(0, len(changes), BATCH):
+            batch = changes[start:start + BATCH]
+            listing.write_text("".join(
+                "\t".join([change.uuid] + [str(part) for part in time.localtime(change.now)[:6]]) + "\n" for change in batch), encoding="utf-8")
+            output = pp.run_applescript("redate-photos.applescript", str(listing))
+            missing += [line.split("\t", 1)[1] for line in output.splitlines() if line.startswith("missing\t")]
+            done += int(output.rsplit(" ", 1)[-1])
+            typer.echo(f"{label}: {start + len(batch)} of {len(changes)} dates given to Photos", err=True)
+    return done, missing
 
 
 def redate_command(
@@ -222,7 +231,8 @@ def redate_command(
                 session = recover.PhotosSession(path)
                 try:
                     session.ensure()
-                    done, missing = set_dates(mine)
+                    typer.echo(f"{label}: opened in Photos; setting {count(len(mine), 'date')}", err=True)
+                    done, missing = set_dates(mine, label)
                 finally:
                     session.close()
         except pp.Busy as error:
