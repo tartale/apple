@@ -77,7 +77,6 @@ def photos(mac, monkeypatch):
     """A Photos in which Delete All is chosen as soon as a library is opened (unless keep is set): its Recently Deleted empties."""
     monkeypatch.setattr(trash_module, "POLL_SECONDS", 0)
     monkeypatch.setattr(trash_module, "QUIT_WAIT_SECONDS", 0)
-    monkeypatch.setattr(trash_module, "EXPIRED_WAIT_SECONDS", 0)
     state = {"opened": [], "quit": 0, "keep": False}
 
     def open_in_photos(path, hidden=False):
@@ -139,17 +138,13 @@ def test_photos_or_videos_lists_only_that_kind(holder):
     assert both.exit_code == 2
 
 
-def test_a_library_whose_items_are_past_30_days_asks_nothing_and_is_left_for_photos(mac, holder, photos):
+def test_a_library_whose_items_are_all_past_30_days_is_not_opened(mac, holder, photos):
     deleted_on(holder / "photos-2018.photoslibrary", datetime(2020, 1, 1, tzinfo=timezone.utc))
-    photos["keep"] = True  # Photos has not got to them yet
     result = runner.invoke(app, ["photos", "trash", "open", str(holder)])
     text = said(result)
     assert result.exit_code == 0, result.output
-    assert "its 2 items (4.0 KB) are past 30 days, so Photos no longer shows them and deletes them itself: nothing to do" in text
-    assert "tom/photos-2018: 2 items still there: Photos deletes them later" in text and photos["quit"] == 1
-    photos["keep"] = False
-    again = runner.invoke(app, ["photos", "trash", "open", str(holder)])
-    assert "tom/photos-2018: Photos deleted them" in said(again)
+    assert photos["opened"] == [] and "Not opened, as what they hold in Recently Deleted is past 30 days" in text and "tom/photos-2018 (2 items)" in text
+    assert "Nothing in Recently Deleted that Photos shows: no library to open." in text
 
 
 def test_items_past_30_days_do_not_hold_up_a_library_whose_others_are_emptied(mac, holder, photos, tmp_path):
