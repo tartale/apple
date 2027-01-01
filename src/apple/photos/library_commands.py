@@ -376,7 +376,8 @@ def libraries_group(
         fail(f"Could not list the PowerPhotos libraries: {error}")
     entries = [(name, path) for name, path, _ in rows]
     group_of = [group for _, _, group in rows]
-    clash = pp.duplicate_names(entries)
+    # a library in a group is Group/Name, so only two of one name in the same group (or both in none) are a clash
+    clash = pp.duplicate_names([(f"{group}/{name}" if group else name, path) for name, path, group in rows])
     if clash and outdated:
         fail(f"{clash} Rename one in PowerPhotos.")
     with ThreadPoolExecutor(max_workers=8) as pool:  # an exact read can mean copying a database over the network; overlap them
@@ -387,8 +388,9 @@ def libraries_group(
         if clash:
             typer.echo(clash, err=True)
         return
-    libraries = dict(entries)
-    versions = {name: version for (name, _), version in zip(entries, read)}
+    qualified = [f"{group}/{name}" if group else name for (name, _), group in zip(entries, group_of)]
+    libraries = {label: path for label, (_, path) in zip(qualified, entries)}
+    versions = {label: version for label, version in zip(qualified, read)}
 
     against = against or os.environ.get("APPLE_PHOTOS_DEFAULT_LIBRARY") or None
     if against:
