@@ -24,7 +24,7 @@ import typer
 from apple.photos import matching
 from apple.photos import powerphotos as pp
 from apple.photos.common import is_dry_run
-from apple.photos.library_commands import DateFormat, NameOption, count, fail, find_library, within
+from apple.photos.library_commands import DateFormat, NameOption, count, fail, within
 from apple.platform import require_macos
 
 DAY = 86400
@@ -32,7 +32,10 @@ SAME = 1  # seconds: how far a date may be from the one asked for and count as s
 
 
 class Change(NamedTuple):
-    """A photo to redate: its Photos identifier, file name, size, date as it is (unix seconds, UTC), new date, and where that came from."""
+    """A photo to redate: its library (label and path), Photos identifier, file name, size, date as it is (unix seconds, UTC), new date,
+    and where that came from."""
+    library: str
+    path: Path
     uuid: str
     name: str
     size: str
@@ -80,23 +83,24 @@ def parse_to(text: str) -> float:
     raise typer.BadParameter(f"{text!r} is not a date such as 2006-10-14 or 2006-10-14 09:30")
 
 
-SHIFT = re.compile(r"([+-]?)(\d+)(y|mo|d|h|min|s)")
+SHIFT = re.compile(r"([+-]?)(\d+)(y|min|mo|m|d|h|s)")
 UNITS = {"d": 86400, "h": 3600, "min": 60, "s": 1}
 
 
 def parse_by(text: str) -> Callable[[float], float]:
-    """What --by does to a date (unix seconds): `1y`, `-1y`, `2mo`, `3d`, `-5h`, `30min`, `10s`, or several together, `1y2mo` (a sign holds
+    """What --by does to a date (unix seconds): `1y`, `-1y`, `2m` (months; `2mo` too), `3d`, `-5h`, `30min`, `10s`, or several together,
+    `3y7m20d` (a sign holds
     for the parts after it). Years and months move the date on the calendar, the time of day kept (a day a month does not have is its
     last); the rest by that much time."""
     text = text.strip().replace(" ", "")
     parts = SHIFT.findall(text)
     if not parts or "".join(sign + number + unit for sign, number, unit in parts) != text:
-        raise typer.BadParameter(f"{text!r} is not a shift such as 1y, -1y, 2mo, 3d, -5h, 30min or 1y2mo")
+        raise typer.BadParameter(f"{text!r} is not a shift such as 1y, -1y, 2m (months), 3d, -5h, 30min or 3y7m20d")
     months = rest = 0
     direction = 1
     for sign, number, unit in parts:  # a sign holds until the next one: -5h30min is five and a half hours back
         direction = -1 if sign == "-" else 1 if sign == "+" else direction
-        if unit in ("y", "mo"):
+        if unit in ("y", "mo", "m"):
             months += direction * int(number) * (12 if unit == "y" else 1)
         else:
             rest += direction * int(number) * UNITS[unit]
@@ -111,35 +115,35 @@ def parse_by(text: str) -> Callable[[float], float]:
     return shifted
 
 
-def planned(library: Path, names: Optional[List[str]], since: Optional[datetime], until: Optional[datetime],
+def planned(libraries: List[Tuple[str, Path]], names: Optional[List[str]], since: Optional[datetime], until: Optional[datetime],
             folders: Optional[List[Path]], to: Optional[float], by: Optional[Callable[[float], float]] = None) -> List[Change]:
-    """The photos chosen and their new dates (now None when no date for one can be told: no file, or files of different times)."""
-    try:
-        photos = pp.library_photos(library)
-    except pp.PowerPhotosError as error:
-        fail(str(error))
-    chosen = within(photos.visible + photos.hidden, since, until, names)
-    items = [(key, uuid) for key in chosen for uuid in photos.uuids.get(key, [])]
+    """The photos chosen in the libraries and their new dates (now None when no date for one can be told: no file, or files of different
+    times). With --to, the earliest of all of them gets the date."""
+    items = []
+    for label, path in libraries:
+        try:
+            photos = pp.library_photos(path)
+        except pp.PowerPhotosError as error:
+            fail(str(error))
+        chosen = within(photos.visible + photos.hidden, since, until, names)
+        items += [(label, path, key, uuid) for key in chosen for uuid in photos.uuids.get(key, [])]
     if not items:
         return []
+    times = file_times(folders) if folders is not None else {}
+    first = min(seconds(key[0]) for _, _, key, _ in items)
     changes = []
-    if folders is not None:
-        times = file_times(folders)
-        for (when, size, name), uuid in items:
+    for label, path, (when, size, name), uuid in items:
+        was = seconds(when)
+        if folders is not None:
             # a file that has the date the photo has now (a copy that took the camera's wrong date) tells nothing
-            found = sorted({int(moment) for moment in times.get((bare(name), size), []) if abs(moment - seconds(when)) > DAY})
-            if len(found) == 1:
-                changes.append(Change(uuid, name, size, seconds(when), float(found[0]), "its file"))
-            else:
-                changes.append(Change(uuid, name, size, seconds(when), None, "no file of its name and size" if not found else f"{len(found)} files of different times"))
-    elif by is not None:
-        for (when, size, name), uuid in items:
-            changes.append(Change(uuid, name, size, seconds(when), by(seconds(when)), "shifted"))
-    else:
-        first = min(seconds(key[0]) for key, _ in items)
-        for (when, size, name), uuid in items:
-            changes.append(Change(uuid, name, size, seconds(when), seconds(when) - first + to, "moved"))
-    return sorted(changes, key=lambda change: (change.name.lower(), change.was))
+            found = sorted({int(moment) for moment in times.get((bare(name), size), []) if abs(moment - was) > DAY})
+            new, why = (float(found[0]), "its file") if len(found) == 1 else (None, "no file of its name and size" if not found else f"{len(found)} files of different times")
+        elif by is not None:
+            new, why = by(was), "shifted"
+        else:
+            new, why = was - first + to, "moved"
+        changes.append(Change(label, path, uuid, name, size, was, new, why))
+    return sorted(changes, key=lambda change: (change.name.lower(), change.library, change.was))
 
 
 def set_dates(changes: List[Change]) -> Tuple[int, List[str]]:
@@ -155,7 +159,10 @@ def set_dates(changes: List[Change]) -> Tuple[int, List[str]]:
 
 
 def redate_command(
-    library: Annotated[str, typer.Argument(help="The library: a name from `./apple photos libraries`, or the path of a .photoslibrary.")],
+    library: Annotated[
+        List[str],
+        typer.Argument(metavar="LIBRARY", help="Where the photos are: a library group in PowerPhotos (all its libraries), a folder that holds libraries, the path of a library, or a library's name from `./apple photos libraries`. Several may be given."),
+    ],
     name: NameOption = None,
     since: Annotated[Optional[datetime], typer.Option(help="Only photos dated from this day on, as they are now (YYYY-MM-DD).", formats=DateFormat)] = None,
     until: Annotated[Optional[datetime], typer.Option(help="Only photos dated up to and including this day, as they are now (YYYY-MM-DD).", formats=DateFormat)] = None,
@@ -169,7 +176,7 @@ def redate_command(
     ] = None,
     by: Annotated[
         Optional[str],
-        typer.Option("--by", help="Move each photo by this much: 1y, -1y, 2mo, 3d, -5h, 30min, 10s, or several together (1y2mo). Years and months move the date on the calendar, keeping the time of day."),
+        typer.Option("--by", help="Move each photo by this much: 1y, -1y, 2m (months), 3d, -5h, 30min, 10s, or several together (3y7m20d; a sign holds for the parts after it). Years and months move the date on the calendar, keeping the time of day."),
     ] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Change nothing; list the photos, by file name, with their dates as they are and as they would be. Same as DRY_RUN=true.")] = False,
 ) -> None:
@@ -185,15 +192,18 @@ def redate_command(
     dry = is_dry_run(dry_run)
     if not dry:
         require_macos()
-    path = Path(library).expanduser() if Path(library).expanduser().is_dir() else find_library(library)
-    changes = planned(path, name, since, until, [folder.expanduser() for folder in from_files] if from_files is not None else None, parse_to(to) if to else None, parse_by(by) if by else None)
+    from apple.photos.trash import libraries_of
+    libraries = libraries_of(library)
+    changes = planned(libraries, name, since, until, [folder.expanduser() for folder in from_files] if from_files is not None else None, parse_to(to) if to else None, parse_by(by) if by else None)
     if not changes:
-        typer.echo("No photo of the library is chosen by --name, --since and --until.", err=True)
+        typer.echo("No photo is chosen by --name, --since and --until.", err=True)
         raise typer.Exit(1)
+    many = len({change.library for change in changes}) > 1
     width = max(len(change.name) for change in changes)
+    place = max(len(change.library) for change in changes)
     for change in changes:
         new = shown(change.now) if change.now is not None else f"left as it is ({change.why})"
-        typer.echo(f"{change.name.ljust(width)}  {shown(change.was)}  ->  {new}")
+        typer.echo(f"{change.name.ljust(width)}  " + (f"{change.library.ljust(place)}  " if many else "") + f"{shown(change.was)}  ->  {new}")
     todo = [change for change in changes if change.now is not None and abs(change.now - change.was) >= SAME]
     left = [change for change in changes if change.now is None]
     years = sorted({time.localtime(change.now).tm_year for change in todo})
@@ -202,28 +212,34 @@ def redate_command(
     if dry or not todo:
         return
     from apple.photos import recover
-    try:
-        with pp.one_at_a_time():
-            session = recover.PhotosSession(path)
-            try:
-                session.ensure()
-                done, missing = set_dates(todo)
-            finally:
-                session.close()
-    except pp.Busy as error:
-        fail(str(error))
-    except pp.PowerPhotosError as error:
-        fail(f"Photos did not set the dates: {error}")
-    recover.wait_until_settled(path, 5, lambda text: typer.echo(text, err=True))
-    wanted = {change.uuid: change.now for change in todo if change.uuid not in missing}
-    rows = pp.read_database(path, lambda db: db.execute(
-        f"select ZUUID, ZDATECREATED from ZASSET where ZUUID in ({','.join('?' * len(wanted))})", list(wanted)).fetchall()) if wanted else []
-    wrong = [uuid for uuid, created in rows if created is None or abs(created + 978307200 - wanted[uuid]) >= SAME]
-    for uuid in missing:
-        typer.echo(f"  Photos has no photo {uuid} (or would not set its date)", err=True)
-    typer.echo(f"Photos set {done} of {len(todo)} dates; {len(rows) - len(wrong)} are so in the library's database"
-               + (f", {len(wrong)} are not (yet)" if wrong else ""), err=True)
-    if missing or wrong:
+    failed = False
+    for label, path in libraries:
+        mine = [change for change in todo if change.path == path]
+        if not mine:
+            continue
+        try:
+            with pp.one_at_a_time():
+                session = recover.PhotosSession(path)
+                try:
+                    session.ensure()
+                    done, missing = set_dates(mine)
+                finally:
+                    session.close()
+        except pp.Busy as error:
+            fail(str(error))
+        except pp.PowerPhotosError as error:
+            fail(f"{label}: Photos did not set the dates: {error}")
+        recover.wait_until_settled(path, 5, lambda text: typer.echo(text, err=True))
+        wanted = {change.uuid: change.now for change in mine if change.uuid not in missing}
+        rows = pp.read_database(path, lambda db: db.execute(
+            f"select ZUUID, ZDATECREATED from ZASSET where ZUUID in ({','.join('?' * len(wanted))})", list(wanted)).fetchall()) if wanted else []
+        wrong = [uuid for uuid, created in rows if created is None or abs(created + 978307200 - wanted[uuid]) >= SAME]
+        for uuid in missing:
+            typer.echo(f"  {label}: Photos has no photo {uuid} (or would not set its date)", err=True)
+        typer.echo(f"{label}: Photos set {done} of {len(mine)} dates; {len(rows) - len(wrong)} are so in the library's database"
+                   + (f", {len(wrong)} are not (yet)" if wrong else ""), err=True)
+        failed = failed or bool(missing or wrong)
+    if failed:
         raise typer.Exit(1)
     if years:
-        typer.echo(f"Photos now dated outside the year of their library go into the library of their year with `./apple photos split - GROUP --fix --media photos --years YEAR`.", err=True)
+        typer.echo("Photos now dated outside the year of their library go into the library of their year with `./apple photos split - GROUP --fix --media photos --years YEAR`.", err=True)

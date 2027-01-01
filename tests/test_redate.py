@@ -69,7 +69,7 @@ def test_from_files_gives_each_photo_its_backup_file_s_time(mac, camera):
     assert result.exit_code == 0, result.output
     assert dates(mac) == {"trip 001.jpg": "2006-10-14 09:00:00", "trip 002.jpg": "2006-10-14 09:05:00", "trip 003.jpg": f"{RESET} 10:00:00", "other.jpg": "2006-05-05 12:00:00"}
     assert "trip 003.jpg 2003-01-01 10:00:00 -> left as it is (no file of its name and size)" in text  # the fingerprint aside, trip 002 is found
-    assert "2 photos to redate (into 2006), 0 right already, 1 left as they are" in text and "Photos set 2 of 2 dates; 2 are so in the library's database" in text
+    assert "2 photos to redate (into 2006), 0 right already, 1 left as they are" in text and "Source: Photos set 2 of 2 dates; 2 are so in the library's database" in text
     assert [call[0] for call in mac.calls("redate-photos.applescript")][0] == ["UUID1\t2006\t10\t14\t9\t0\t0", "UUID2\t2006\t10\t14\t9\t5\t0"]
 
 
@@ -96,7 +96,7 @@ def test_what_is_asked_wrongly_is_refused(mac, camera):
     assert redate("Source", "--to", "2006-10-14").exit_code == 2  # every photo of the library
     assert redate("Source", "--name", "trip*", "--to", "October").exit_code == 2
     nothing = redate("Source", "--name", "nope*", "--to", "2006-10-14")
-    assert nothing.exit_code == 1 and "No photo of the library is chosen" in nothing.output
+    assert nothing.exit_code == 1 and "No photo is chosen" in nothing.output
 
 
 def test_a_photo_photos_does_not_redate_is_said_and_fails_the_run(mac, camera, monkeypatch):
@@ -122,3 +122,27 @@ def test_shifts_are_read_as_the_calendar_has_them():
     for bad in ("1year", "1", "y", "1y x"):
         with pytest.raises(Exception):
             parse_by(bad)
+
+
+def test_a_range_of_numbers_in_a_name_and_months_as_m(mac, camera):
+    result = redate("Source", "--name", "trip {002..003}.jpg", "--since", RESET, "--until", RESET, "--by", "3y7m20d")
+    assert result.exit_code == 0, result.output
+    assert {name: when for name, when in dates(mac).items() if name.startswith("trip")} == {
+        "trip 001.jpg": f"{RESET} 09:00:00", "trip 002.jpg": "2006-08-21 09:05:00", "trip 003.jpg": "2006-08-21 10:00:00"}
+    again = redate("Source", "--name", "trip {002..003}.jpg", "--since", RESET, "--until", RESET, "--by", "3y7m20d")
+    assert again.exit_code == 1 and "No photo is chosen" in again.output  # a rerun moves nothing twice
+
+
+def test_a_group_s_libraries_are_redated_each_in_turn(mac, camera, monkeypatch, tmp_path):
+    from test_groups import grouped
+    add_photos(mac.libraries["photos-2018"], [(f"{RESET} 11:00:00", 500, "trip 100.jpg")])
+    grouped(mac, monkeypatch, Source="Tom", **{"photos-2018": "Tom"})
+    opened = []
+    monkeypatch.setattr(recover_module, "open_in_photos", lambda path: opened.append(path.name) or monkeypatch.setenv("FAKE_PHOTOS_LIBRARY", str(path)) or False)
+    result = redate("Tom", "--name", "trip*", "--since", RESET, "--until", RESET, "--by", "1y", "--dry-run")
+    assert result.exit_code == 0 and "4 photos to redate (into 2004)" in result.output and "Tom/photos-2018" in result.output
+    result = redate("Tom", "--name", "trip*", "--since", RESET, "--until", RESET, "--by", "1y")
+    assert result.exit_code == 0, result.output
+    assert opened == ["Source.photoslibrary", "photos-2018.photoslibrary"]
+    assert [len(call[0]) for call in mac.calls("redate-photos.applescript")] == [3, 1]  # each library is given its own photos only
+    assert {key[2]: key[0] for key in pp.library_photos(mac.libraries["photos-2018"]).visible}["trip 100.jpg"] == "2004-01-01 11:00:00"

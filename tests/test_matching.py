@@ -392,3 +392,11 @@ def test_a_name_matches_a_backup_file_whose_name_ends_in_the_icloud_fingerprint(
     assert not pp.named(["IMG_0221"], backup) and not pp.named(["IMG_0220.MOV"], backup)
     not_a_fingerprint = "IMG_0220_abcdefghijklmnopqrstuvwxyz12.JPG"  # 28 letters that do not decode to one
     assert not m.fingerprint_in(not_a_fingerprint) and not pp.named(["IMG_0220"], not_a_fingerprint)
+
+
+def test_a_name_can_hold_a_range_of_numbers():
+    from apple.photos import powerphotos as pp
+    assert pp.numbered("trip {008..011}.jpg") == ["trip 008.jpg", "trip 009.jpg", "trip 010.jpg", "trip 011.jpg"]
+    assert pp.numbered("IMG_{9..11}") == ["IMG_9", "IMG_10", "IMG_11"] and pp.numbered("a.jpg") == ["a.jpg"]
+    assert pp.named(["washingtontrip {049..163}.jpg"], "washingtontrip 093.jpg") and not pp.named(["washingtontrip {049..163}.jpg"], "washingtontrip 164.jpg")
+    assert pp.named(["washingtontrip {000..048}"], "washingtontrip 000.JPG") and not pp.named(["washingtontrip {000..048}"], "washingtontrip 0.jpg")

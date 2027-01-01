@@ -46,7 +46,7 @@ NameOption = Annotated[
     typer.Option(
         "--name",
         help="Only photos with this file name, as the other commands show it, with or without its extension (`IMG_0897` or `IMG_0897.JPG`), "
-        "or a pattern with `*` for any characters and `?` for one (`'IMG_08*'`), case ignored and `.jpeg` the same as `.jpg`. Repeat for several; a photo with any of them is used. Combines with "
+        "or a pattern with `*` for any characters, `?` for one and `{049..163}` for each number of a range (`'IMG_08*'`, `'trip {049..163}.jpg'`), case ignored and `.jpeg` the same as `.jpg`. Repeat for several; a photo with any of them is used. Combines with "
         "--since, --until and --media.",
     ),
 ]
