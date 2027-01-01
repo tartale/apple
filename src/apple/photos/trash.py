@@ -22,6 +22,7 @@ from apple.platform import require_macos
 APPLE_EPOCH = 978307200  # 2001-01-01, which the Photos database counts its seconds from
 KEPT_DAYS = 30  # how long Photos keeps a photo in Recently Deleted
 POLL_SECONDS = 5.0  # between looks at a library open in Photos
+EXPIRED_WAIT_SECONDS = 120.0  # how long a library whose items are all past their 30 days is left open for Photos to delete them
 QUIT_WAIT_SECONDS = 120.0  # for Photos to go away after it is asked to quit
 
 
@@ -78,6 +79,12 @@ def recently_deleted(library: Path) -> List[Deleted]:
     return [Deleted(name or "", size or 0, when(taken), when(deleted)) for name, size, taken, deleted in pp.read_database(library, read)]
 
 
+def expired(item: Deleted, now: Optional[datetime] = None) -> bool:
+    """Whether the item's 30 days are over: Photos no longer shows it in Recently Deleted, and deletes it itself (while it has the
+    library open, when it gets to it); until then the database keeps it."""
+    return item.deleted is not None and item.deleted + timedelta(days=KEPT_DAYS) <= (now or datetime.now(timezone.utc))
+
+
 def read_all(libraries: List[tuple]) -> List[tuple]:
     """(label, path, what it holds in Recently Deleted, or None when it cannot be read) for each library."""
     found = []
@@ -123,9 +130,11 @@ def list_command(
     shown = [(label, held) for label, _, held in rows if held]
     width = max((len(label) for label, _ in shown), default=0)
     for label, held in shown:
-        due = min((item.deleted + timedelta(days=KEPT_DAYS) for item in held if item.deleted), default=None)
-        gone = "" if due is None else f"; due to be deleted for good from {day(due)}" if due > datetime.now(timezone.utc) else \
-            f"; {KEPT_DAYS} days over since {day(due)}: Photos deletes them when it next opens the library"
+        over = [item for item in held if expired(item)]
+        due = min((item.deleted + timedelta(days=KEPT_DAYS) for item in held if item.deleted and not expired(item)), default=None)
+        gone = "" if due is None else f"; due to be deleted for good from {day(due)}"
+        if over:
+            gone += f"; {'all' if len(over) == len(held) else len(over)} past {KEPT_DAYS} days: Photos no longer shows them, and deletes them itself"
         typer.echo(f"{label.ljust(width)}  {count(len(held), noun):>11}  {format_size(sum(item.size for item in held)):>9}{gone}")
         if all_items or kind:
             for item in sorted(held, key=lambda item: (item.deleted or datetime.min.replace(tzinfo=timezone.utc), item.name)):
@@ -150,8 +159,10 @@ def enter_pressed() -> bool:
 
 def open_command(sources: SourcesArgument) -> None:
     """[macOS only] Open each library that has something in Recently Deleted in Photos, one after another, for you to empty it there:
-    choose Recently Deleted in the sidebar, then Delete All. Once its Recently Deleted is empty (read from its database), or when you
-    press Enter to skip it, Photos is asked to quit and the next library is opened."""
+    choose Recently Deleted in the sidebar, then Delete All. Once what Photos shows there is gone (read from its database: an item
+    past its 30 days it no longer shows, and deletes itself), or when you press Enter to skip it, Photos is asked to quit and the next
+    library is opened. A library that holds only items past their 30 days is left open a couple of minutes for Photos to delete them,
+    with nothing for you to do."""
     require_macos()
     rows = [(label, path, held) for label, path, held in read_all(libraries_of(sources)) if held]
     if not rows:
@@ -160,9 +171,16 @@ def open_command(sources: SourcesArgument) -> None:
     try:
         with pp.one_at_a_time():
             for number, (label, path, held) in enumerate(rows, 1):
-                typer.echo(f"{label} ({number} of {len(rows)}): {count(len(held), 'item')} ({format_size(sum(item.size for item in held))}) in Recently Deleted. "
-                           "In Photos, choose Recently Deleted, then Delete All; press Enter here to skip it.", err=True)
+                shown = [item for item in held if not expired(item)]
+                size = format_size(sum(item.size for item in shown or held))
+                if shown:
+                    typer.echo(f"{label} ({number} of {len(rows)}): {count(len(shown), 'item')} ({size}) in Recently Deleted. "
+                               "In Photos, choose Recently Deleted, then Delete All; press Enter here to skip it.", err=True)
+                else:
+                    typer.echo(f"{label} ({number} of {len(rows)}): its {count(len(held), 'item')} ({size}) are past {KEPT_DAYS} days, so Photos no longer shows "
+                               "them and deletes them itself: nothing to do, it is open for Photos to get to them (press Enter to go on).", err=True)
                 pp.open_in_photos(path)
+                until = time.monotonic() + EXPIRED_WAIT_SECONDS
                 while True:
                     time.sleep(POLL_SECONDS)
                     if enter_pressed():
@@ -172,8 +190,11 @@ def open_command(sources: SourcesArgument) -> None:
                         left = recently_deleted(path)
                     except (OSError, *pp.READ_ERRORS):
                         continue  # Photos may be writing it
-                    if not left:
-                        typer.echo(f"{label}: Recently Deleted is empty", err=True)
+                    if shown and not [item for item in left if not expired(item)]:
+                        typer.echo(f"{label}: Recently Deleted is empty" + (f" ({count(len(left), 'item')} past {KEPT_DAYS} days Photos deletes itself)" if left else ""), err=True)
+                        break
+                    if not shown and (not left or time.monotonic() >= until):
+                        typer.echo(f"{label}: " + ("Photos deleted them" if not left else f"{count(len(left), 'item')} still there: Photos deletes them later, while it has the library open"), err=True)
                         break
                 pp.quit_photos()
                 quit_by = time.monotonic() + QUIT_WAIT_SECONDS

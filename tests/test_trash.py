@@ -56,7 +56,7 @@ def test_list_says_when_the_30_days_are_over_and_lists_the_items_with_photos(hol
     deleted_on(holder / "photos-2018.photoslibrary", datetime(2020, 1, 1, tzinfo=timezone.utc))
     result = runner.invoke(app, ["photos", "trash", "list", str(holder), "--all"])
     text = said(result)
-    assert "30 days over since 2020-01-31: Photos deletes them when it next opens the library" in text
+    assert "all past 30 days: Photos no longer shows them, and deletes them itself" in text and "due to be deleted" not in text
     assert "deleted 2020-01-01 taken 2018-06-01 1.0 KB a.jpg" in text and "kept.jpg" not in text
 
 
@@ -77,6 +77,7 @@ def photos(mac, monkeypatch):
     """A Photos in which Delete All is chosen as soon as a library is opened (unless keep is set): its Recently Deleted empties."""
     monkeypatch.setattr(trash_module, "POLL_SECONDS", 0)
     monkeypatch.setattr(trash_module, "QUIT_WAIT_SECONDS", 0)
+    monkeypatch.setattr(trash_module, "EXPIRED_WAIT_SECONDS", 0)
     state = {"opened": [], "quit": 0, "keep": False}
 
     def open_in_photos(path, hidden=False):
@@ -90,6 +91,13 @@ def photos(mac, monkeypatch):
     monkeypatch.setattr(pp, "open_in_photos", open_in_photos)
     monkeypatch.setattr(pp, "quit_photos", lambda: state.__setitem__("quit", state["quit"] + 1))
     monkeypatch.setattr(pp, "libraries_open_in_photos", lambda: [])
+    looks = {"n": 0}
+
+    def enter_pressed():  # a test that waits on something that never comes fails (as "skipped") instead of hanging
+        looks["n"] += 1
+        return looks["n"] > 50
+
+    monkeypatch.setattr(trash_module, "enter_pressed", enter_pressed)
     return state
 
 
@@ -107,7 +115,7 @@ def test_enter_skips_a_library_that_is_not_emptied(mac, holder, photos, monkeypa
     photos["keep"] = True
     monkeypatch.setattr(trash_module, "enter_pressed", lambda: True)
     result = runner.invoke(app, ["photos", "trash", "open", str(holder)])
-    assert result.exit_code == 0 and "tom/photos-2018: skipped" in said(result) and photos["quit"] == 1
+    assert result.exit_code == 0 and "tom/photos-2018: skipped" in said(result) and photos["quit"] == 1  # after the wait gives up
 
 
 def test_open_is_for_macos_only(holder, monkeypatch):
@@ -129,3 +137,44 @@ def test_photos_or_videos_lists_only_that_kind(holder):
     assert "a.jpg" not in plain.stdout and "tom/videos-2018" in plain.stdout  # the libraries only, of every kind
     both = runner.invoke(app, ["photos", "trash", "list", str(holder), "--photos", "--videos"])
     assert both.exit_code == 2
+
+
+def test_a_library_whose_items_are_past_30_days_asks_nothing_and_is_left_for_photos(mac, holder, photos):
+    deleted_on(holder / "photos-2018.photoslibrary", datetime(2020, 1, 1, tzinfo=timezone.utc))
+    photos["keep"] = True  # Photos has not got to them yet
+    result = runner.invoke(app, ["photos", "trash", "open", str(holder)])
+    text = said(result)
+    assert result.exit_code == 0, result.output
+    assert "its 2 items (4.0 KB) are past 30 days, so Photos no longer shows them and deletes them itself: nothing to do" in text
+    assert "tom/photos-2018: 2 items still there: Photos deletes them later" in text and photos["quit"] == 1
+    photos["keep"] = False
+    again = runner.invoke(app, ["photos", "trash", "open", str(holder)])
+    assert "tom/photos-2018: Photos deleted them" in said(again)
+
+
+def test_items_past_30_days_do_not_hold_up_a_library_whose_others_are_emptied(mac, holder, photos, tmp_path):
+    library = holder / "photos-2018.photoslibrary"
+    deleted_on(library, datetime.now(timezone.utc) - timedelta(days=3))
+    db = sqlite3.connect(library / "database" / "Photos.sqlite")  # one of the two deleted long ago
+    db.execute("update ZASSET set ZTRASHEDDATE = ? where Z_PK = 1", (datetime(2020, 1, 1, tzinfo=timezone.utc).timestamp() - APPLE_EPOCH,))
+    db.commit()
+    db.close()
+    real = pp.open_in_photos
+
+    def delete_all_shown(path, hidden=False):  # Delete All takes what Photos shows, not what it keeps past the 30 days
+        photos["opened"].append(path.name)
+        db = sqlite3.connect(path / "database" / "Photos.sqlite")
+        db.execute("update ZASSET set ZTRASHEDSTATE = 0 where ZTRASHEDSTATE != 0 and Z_PK != 1")
+        db.commit()
+        db.close()
+
+    pp.open_in_photos = delete_all_shown
+    try:
+        listed = runner.invoke(app, ["photos", "trash", "list", str(holder)])
+        assert "1 past 30 days: Photos no longer shows them" in said(listed) and "due to be deleted for good from" in said(listed)
+        result = runner.invoke(app, ["photos", "trash", "open", str(holder)])
+    finally:
+        pp.open_in_photos = real
+    text = said(result)
+    assert "tom/photos-2018 (1 of 1): 1 item (3.0 KB) in Recently Deleted" in text
+    assert "tom/photos-2018: Recently Deleted is empty (1 item past 30 days Photos deletes itself)" in text
