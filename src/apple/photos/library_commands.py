@@ -46,7 +46,7 @@ NameOption = Annotated[
     typer.Option(
         "--name",
         help="Only photos with this file name, as the other commands show it, with or without its extension (`IMG_0897` or `IMG_0897.JPG`), "
-        "or a pattern with `*` for any characters and `?` for one (`'IMG_08*'`), case ignored and `.jpeg` the same as `.jpg`. Repeat for several; a photo with any of them is used. Combines with "
+        "or a pattern with `*` for any characters, `?` for one and `{049..163}` for each number of a range (`'IMG_08*'`, `'trip {049..163}.jpg'`), case ignored and `.jpeg` the same as `.jpg`. Repeat for several; a photo with any of them is used. Combines with "
         "--since, --until and --media.",
     ),
 ]
@@ -1551,7 +1551,22 @@ def fix_strays(libraries: dict, part: split_plan.Part, kind: str, outside: Count
     return bool(gone)
 
 
-def check_years(libraries: dict, kinds: list, first_year: int, last_year: int, destination_name: str, source_data: Optional[pp.Photos], max_bytes: Optional[int], fix: Optional[dict] = None, match: matching.Mode = matching.TOLERANT, timeout: float = DEFAULT_TIMEOUT, ignore_blacklist: bool = False, source: Optional[str] = None) -> bool:
+def parse_year_list(text: str) -> List[int]:
+    """The years of --years: a year (`2018`), a range (`2018-2020`) or several of either, comma-separated (`2002,2003,2005`,
+    `2002-2003,2005`); in order, each once."""
+    years = set()
+    for part in text.split(","):
+        found = re.fullmatch(r"(\d{4})(?:-(\d{4}))?", part.strip())
+        if not found:
+            raise typer.BadParameter("--years must be years or ranges, comma-separated, such as 2018, 2018-2020 or 2002,2003,2005")
+        first, last = int(found.group(1)), int(found.group(2) or found.group(1))
+        if last < first:
+            raise typer.BadParameter(f"--years: {part.strip()} ends before it starts")
+        years.update(range(first, last + 1))
+    return sorted(years)
+
+
+def check_years(libraries: dict, kinds: list, years: List[int], destination_name: str, source_data: Optional[pp.Photos], max_bytes: Optional[int], fix: Optional[dict] = None, match: matching.Mode = matching.TOLERANT, timeout: float = DEFAULT_TIMEOUT, ignore_blacklist: bool = False, source: Optional[str] = None) -> bool:
     """--check: for each year and kind, the libraries photos would be split into (those the source's photos need, or without
     a source those that exist: the name, or name-1, name-2 ...), each checked by check_part. A year with no library
     that needs none (the source has nothing in it) or, without a source, has none, is named at the end. True when every
@@ -1580,13 +1595,13 @@ def check_years(libraries: dict, kinds: list, first_year: int, last_year: int, d
     # Only the years asked for are read, and a library either side of one only when something near its ends needs it; all of
     # them at once, before the first is looked at, so that what the neighbors held is what they held before any was fixed.
     wanted = [
-        name for kind in kinds for year in range(first_year, last_year + 1) for part in parts_of(kind, year)
+        name for kind in kinds for year in years for part in parts_of(kind, year)
         for name in [part.name, *neighbors(kind, year, part)]
     ]
     libs.preload(wanted)
     in_order, nothing = True, []
     for kind in kinds:
-        for year in range(first_year, last_year + 1):
+        for year in years:
             parts = parts_of(kind, year)
             if not parts:
                 nothing.append(destination_name.format(media=kind, year=year))
@@ -1611,7 +1626,7 @@ def check_years(libraries: dict, kinds: list, first_year: int, last_year: int, d
 
 def split_command(
     media: Annotated[Media, typer.Option(help="Split photos, videos or both. With all, photos and videos go to their own libraries (photos-2018 and videos-2018), in the same run.")],
-    years: Annotated[str, typer.Option(help="One year or a range, such as 2018 or 2018-2020.")],
+    years: Annotated[str, typer.Option(help="Years or ranges, comma-separated, such as 2018, 2018-2020 or 2002,2003,2005.")],
     source: Annotated[Optional[str], typer.Argument(metavar="[SOURCE]", help="Source library, as named by `./apple photos libraries`. Needed unless --check is given: `-` is no source, to give a DESTINATION to --check without one.")] = None,
     destination_name: Annotated[
         str, typer.Argument(metavar="[DESTINATION]", help="Destination library name for each year; {media} and {year} are filled in. A PowerPhotos library group files each year into the library of the group named {media}-{year}.")
@@ -1703,12 +1718,7 @@ def split_command(
         source = None
     if source is None and not check:
         raise typer.BadParameter("SOURCE is needed (it is optional only with --check)")
-    first, _, last = years.partition("-")
-    if not (first.isdigit() and (last.isdigit() or not last)):
-        raise typer.BadParameter("--years must be a year or a range such as 2018-2020")
-    first_year, last_year = int(first), int(last or first)
-    if last_year < first_year:
-        raise typer.BadParameter("--years ends before it starts")
+    year_list = parse_year_list(years)
     if not check_duplicates and not skip_complete:
         raise typer.BadParameter("--no-skip-complete copies every year whole and lets PowerPhotos skip what is there, so it needs --check-duplicates")
     if check and (check_duplicates or not skip_complete):
@@ -1730,7 +1740,7 @@ def split_command(
             if check:
                 if source and source_data is None:
                     fail(f"The photos of {source} cannot be read from its database, so what is missing cannot be worked out.")
-                in_order = check_years(libraries, kinds, first_year, last_year, destination_name, source_data, max_bytes,
+                in_order = check_years(libraries, kinds, year_list, destination_name, source_data, max_bytes,
                                        {"on_upgrade": on_upgrade, "dry": dry, "source": source} if fix else None, match, timeout, ignore_blacklist, source)
                 if not in_order:
                     raise typer.Exit(1)
@@ -1758,13 +1768,13 @@ def split_command(
                 """The libraries beside a part, which matter only on an end the source has a photo within a day of."""
                 return adjacent_libraries(plan, kind, year, part, source_photos)
 
-            work = [part for kind in kinds for year in range(first_year, last_year + 1) for part in plan(kind, year)]
+            work = [part for kind in kinds for year in year_list for part in plan(kind, year)]
             absent = [part.name for part in work if part.name not in libraries]
             if absent and on_missing == OnMissing.stop and not dry:
                 fail(f"Not in PowerPhotos: {', '.join(absent)}. Create them there, or use --on-missing skip.")
             if source_photos is not None:  # what each library holds is read once, all at the start, and only for the years asked for
                 libs.preload([
-                    name for kind in kinds for year in range(first_year, last_year + 1) for part in plan(kind, year)
+                    name for kind in kinds for year in year_list for part in plan(kind, year)
                     for name in [part.name, *nearby_names(kind, year, part)]
                 ])
             for kind in kinds:
@@ -1777,7 +1787,7 @@ def split_command(
                             "not copied: Photos keeps them out of view and PowerPhotos does not list them.",
                             err=True,
                         )
-                for year in range(first_year, last_year + 1):
+                for year in year_list:
                     parts = plan(kind, year)
                     if len(parts) > 1:
                         typer.echo(f"{parts[0].name.rsplit('-', 1)[0]}: {split_plan.format_size(sum(p.size for p in parts))} over the "

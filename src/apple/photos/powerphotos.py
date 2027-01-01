@@ -225,13 +225,31 @@ def named(patterns: Optional[List[str]], name: str) -> bool:
     """Whether a file name is one of the names asked for: True when none were asked for, else when any pattern matches the name, or
     the name without its extension (`IMG_0897` is `IMG_0897.JPG` and `IMG_0897.MOV`), or the name without the iCloud fingerprint a
     backup adds to a name it had to change (`IMG_0220` is `IMG_0220_Aa3EX7fbanEOah0Y2+d2U9K60kkp.JPG`), as names are compared everywhere
-    (case ignored, `.jpeg` is `.jpg`), a `*` standing for any characters and a `?` for one (a `[` is just that character)."""
+    (case ignored, `.jpeg` is `.jpg`), a `*` standing for any characters and a `?` for one (a `[` is just that character), and `{049..163}`
+    for each number of that range (see numbered)."""
     if not patterns:
         return True
     full = normalized_name(name)
     stem, extension = os.path.splitext(full)
     bare = stem[:-29] if matching.fingerprint_in(name) else stem  # the `_` and the 28 characters
-    return any(fnmatch.fnmatchcase(text, normalized_name(pattern).replace("[", "[[]")) for pattern in patterns for text in (full, stem, bare, bare + extension))
+    return any(fnmatch.fnmatchcase(text, normalized_name(one).replace("[", "[[]"))
+               for pattern in patterns for one in numbered(pattern) for text in (full, stem, bare, bare + extension))
+
+
+NUMBER_RANGE = re.compile(r"\{(\d+)\.\.(\d+)\}")
+
+
+def numbered(pattern: str) -> List[str]:
+    """The patterns a pattern with a range of numbers stands for, as a shell spells it: `trip {049..163}.jpg` is `trip 049.jpg` to
+    `trip 163.jpg`, each number as wide as the first is written (049: three digits). Without a range, the pattern itself."""
+    found = NUMBER_RANGE.search(pattern)
+    if not found:
+        return [pattern]
+    low, high = int(found.group(1)), int(found.group(2))
+    width = len(found.group(1)) if found.group(1).startswith("0") else 0
+    step = 1 if high >= low else -1
+    return [one for number in range(low, high + step, step)
+            for one in numbered(pattern[:found.start()] + str(number).zfill(width) + pattern[found.end():])]
 
 
 def media_of(name: str) -> Optional[str]:

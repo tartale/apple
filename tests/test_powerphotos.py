@@ -180,9 +180,19 @@ def test_split_copies_each_year_into_its_own_library(mac):
     ]
 
 
+def test_split_takes_a_list_of_years_and_ranges(mac, tmp_path):
+    for year in (2015, 2016):
+        mac.libraries[f"photos-{year}"] = make_library(tmp_path, f"photos-{year}", 19607)
+    mac.republish(mac.libraries)
+    result = runner.invoke(app, ["photos", "split", "Source", "--media", "photos", "--years", "2019,2015-2016,2019", "--check-duplicates"])
+    assert result.exit_code == 0, result.output
+    assert [call[1] for call in mac.calls("copy-photos.applescript")] == ["photos-2015", "photos-2016", "photos-2019"]
+
+
 def test_split_rejects_a_bad_year_range(mac):
     assert runner.invoke(app, ["photos", "split", "Source", "--media", "photos", "--years", "x"]).exit_code == 2
     assert runner.invoke(app, ["photos", "split", "Source", "--media", "photos", "--years", "2019-2018"]).exit_code == 2
+    assert runner.invoke(app, ["photos", "split", "Source", "--media", "photos", "--years", "2018,"]).exit_code == 2
 
 
 def test_model_version_reads_the_database_and_tolerates_a_missing_one(tmp_path):
