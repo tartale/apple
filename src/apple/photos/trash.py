@@ -163,19 +163,19 @@ def open_command(sources: SourcesArgument) -> None:
     library is opened. A library that holds only items past their 30 days is not opened: there is nothing in it to delete, and when
     Photos deletes them for good is up to it."""
     require_macos()
-    found = [(label, path, held) for label, path, held in read_all(libraries_of(sources)) if held]
-    rows = [(label, path, held) for label, path, held in found if any(not expired(item) for item in held)]
-    left_to_photos = [(label, held) for label, path, held in found if all(expired(item) for item in held)]
-    if left_to_photos:
-        typer.echo(f"Not opened, as what they hold in Recently Deleted is past {KEPT_DAYS} days (Photos no longer shows it, and deletes it itself): "
-                   + ", ".join(f"{label} ({count(len(held), 'item')})" for label, held in left_to_photos), err=True)
-    if not rows:
+    rows = [(label, path, held) for label, path, held in read_all(libraries_of(sources)) if held]
+    if not any(not expired(item) for _, _, held in rows for item in held):
+        for label, _, held in rows:
+            typer.echo(f"{label}: {count(len(held), 'item')} past {KEPT_DAYS} days, which Photos no longer shows and deletes itself: not opened", err=True)
         typer.echo("Nothing in Recently Deleted that Photos shows: no library to open.", err=True)
         return
     try:
         with pp.one_at_a_time():
             for number, (label, path, held) in enumerate(rows, 1):
                 shown = [item for item in held if not expired(item)]
+                if not shown:
+                    typer.echo(f"{label} ({number} of {len(rows)}): {count(len(held), 'item')} past {KEPT_DAYS} days, which Photos no longer shows and deletes itself: not opened", err=True)
+                    continue
                 typer.echo(f"{label} ({number} of {len(rows)}): {count(len(shown), 'item')} ({format_size(sum(item.size for item in shown))}) in Recently Deleted. "
                            "In Photos, choose Recently Deleted, then Delete All; press Enter here to skip it.", err=True)
                 pp.open_in_photos(path)

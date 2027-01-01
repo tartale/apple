@@ -143,7 +143,7 @@ def test_a_library_whose_items_are_all_past_30_days_is_not_opened(mac, holder, p
     result = runner.invoke(app, ["photos", "trash", "open", str(holder)])
     text = said(result)
     assert result.exit_code == 0, result.output
-    assert photos["opened"] == [] and "Not opened, as what they hold in Recently Deleted is past 30 days" in text and "tom/photos-2018 (2 items)" in text
+    assert photos["opened"] == [] and "tom/photos-2018: 2 items past 30 days, which Photos no longer shows and deletes itself: not opened" in text
     assert "Nothing in Recently Deleted that Photos shows: no library to open." in text
 
 
@@ -173,3 +173,13 @@ def test_items_past_30_days_do_not_hold_up_a_library_whose_others_are_emptied(ma
     text = said(result)
     assert "tom/photos-2018 (1 of 1): 1 item (3.0 KB) in Recently Deleted" in text
     assert "tom/photos-2018: Recently Deleted is empty (1 item past 30 days Photos deletes itself)" in text
+
+
+def test_a_library_past_30_days_is_passed_over_in_its_turn(mac, holder, photos):
+    add_photos(holder / "photos-2019.photoslibrary", [("2019-06-01 12:00:00", 500, "kept.jpg"), ("2019-06-02 12:00:00", 700, "new.jpg", "trashed")])
+    deleted_on(holder / "photos-2018.photoslibrary", datetime(2020, 1, 1, tzinfo=timezone.utc))
+    deleted_on(holder / "photos-2019.photoslibrary", datetime.now(timezone.utc) - timedelta(days=2))
+    result = runner.invoke(app, ["photos", "trash", "open", str(holder)])
+    lines = [line for line in result.output.splitlines() if line.startswith("tom/")]
+    assert lines[0] == "tom/photos-2018 (1 of 2): 2 items past 30 days, which Photos no longer shows and deletes itself: not opened"
+    assert lines[1].startswith("tom/photos-2019 (2 of 2): 1 item") and photos["opened"] == ["photos-2019.photoslibrary"]
